@@ -3,6 +3,10 @@ package org.mskcc.cbio.oncokb.web.rest;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.jhipster.config.JHipsterProperties;
+import io.opentracing.Scope;
+import io.opentracing.mock.MockSpan;
+import io.opentracing.mock.MockTracer;
+import io.opentracing.util.GlobalTracer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -94,6 +98,7 @@ class McpGatewayTest {
     private static final byte[] TOOL_ERROR = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"isError\":true}}"
         .getBytes(StandardCharsets.UTF_8);
     private static final BlockingQueue<CoreRequest> CORE_REQUESTS = new LinkedBlockingQueue<>();
+    private static final MockTracer MOCK_TRACER = new MockTracer();
     private static HttpServer core;
 
     @Autowired
@@ -124,6 +129,8 @@ class McpGatewayTest {
 
     @BeforeEach
     void setup() {
+        GlobalTracer.registerIfAbsent(MOCK_TRACER);
+        MOCK_TRACER.reset();
         CORE_REQUESTS.clear();
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity())
             .addFilters((request, response, chain) -> {
@@ -468,6 +475,99 @@ class McpGatewayTest {
             .andExpect(status().isOk());
         verifyNoInteractions(tokenStats);
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void tagsActiveSpanForKnownAndUnknownMcpOperations() throws Exception {
+        MockSpan knownTool = MOCK_TRACER.buildSpan("known-tool").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(knownTool)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "annotate_mutations_byProteinChange"))
+                    .queryParam("status", "200").queryParam("reply", "success"))
+                .andExpect(status().isOk());
+        } finally {
+            knownTool.finish();
+        }
+        assertThat(knownTool.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .containsEntry("mcp.method", "tools/call")
+            .containsEntry("mcp.tool.name", "annotate_mutations_byProteinChange")
+            .hasSize(3);
+
+        MockSpan unknownTool = MOCK_TRACER.buildSpan("unknown-tool").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(unknownTool)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), toolCall("2", "unlisted_secret_tool"))
+                    .queryParam("status", "200").queryParam("reply", "success"))
+                .andExpect(status().isOk());
+        } finally {
+            unknownTool.finish();
+        }
+        assertThat(unknownTool.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .containsEntry("mcp.method", "tools/call")
+            .containsEntry("mcp.tool.name", "other")
+            .hasSize(3);
+
+        MockSpan initSpan = MOCK_TRACER.buildSpan("initialize").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(initSpan)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}")
+                    .queryParam("status", "200").queryParam("reply", "success"))
+                .andExpect(status().isOk());
+        } finally {
+            initSpan.finish();
+        }
+        assertThat(initSpan.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .containsEntry("mcp.method", "initialize")
+            .doesNotContainKey("mcp.tool.name")
+            .hasSize(2);
+
+        MockSpan unknownMethod = MOCK_TRACER.buildSpan("unknown-method").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(unknownMethod)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"vendor/custom\"}")
+                    .queryParam("status", "200").queryParam("reply", "success"))
+                .andExpect(status().isOk());
+        } finally {
+            unknownMethod.finish();
+        }
+        assertThat(unknownMethod.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .containsEntry("mcp.method", "other")
+            .doesNotContainKey("mcp.tool.name")
+            .hasSize(2);
+    }
+
+    @Test
+    void tagsProtocolOnOversizedOrMalformedAndSkipsRejectedRoutes() throws Exception {
+        MockSpan malformed = MOCK_TRACER.buildSpan("malformed").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(malformed)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), "{malformed").queryParam("status", "200").queryParam("reply", "success"))
+                .andExpect(status().isOk());
+        } finally {
+            malformed.finish();
+        }
+        assertThat(malformed.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .hasSize(1);
+
+        MockSpan oversized = MOCK_TRACER.buildSpan("oversized").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(oversized)) {
+            mvc.perform(request(token(AuthoritiesConstants.API), String.join("", Collections.nCopies(MAX_REQUEST_BYTES + 1, "a"))))
+                .andExpect(status().isPayloadTooLarge());
+        } finally {
+            oversized.finish();
+        }
+        assertThat(oversized.tags())
+            .containsEntry("traffic.protocol", "mcp")
+            .hasSize(1);
+
+        MockSpan rejectedMethod = MOCK_TRACER.buildSpan("rejected-method").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(rejectedMethod)) {
+            mvc.perform(get(PATH).header("Authorization", "Bearer " + token(AuthoritiesConstants.API)))
+                .andExpect(status().isMethodNotAllowed());
+        } finally {
+            rejectedMethod.finish();
+        }
+        assertThat(rejectedMethod.tags()).isEmpty();
     }
 
     private String toolCall(String id, String tool) {

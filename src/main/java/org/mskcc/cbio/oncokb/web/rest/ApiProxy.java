@@ -6,6 +6,8 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import io.opentracing.Span;
+import io.opentracing.util.GlobalTracer;
 import org.apache.http.conn.ConnectTimeoutException;
 import org.mskcc.cbio.oncokb.config.application.ApplicationProperties;
 import org.mskcc.cbio.oncokb.domain.Token;
@@ -42,8 +44,11 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -53,7 +58,39 @@ import java.util.stream.Collectors;
 public class ApiProxy {
     private static final String MCP_PATH = "/api/v1/mcp";
     private static final JsonFactory MCP_JSON = new JsonFactory();
-    private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null);
+    private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null, null);
+    private static final Set<String> KNOWN_MCP_METHODS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "initialize",
+        "notifications/initialized",
+        "notifications/cancelled",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "prompts/list",
+        "prompts/get"
+    )));
+    private static final Set<String> KNOWN_MCP_TOOLS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        "annotate_mutations_byProteinChange",
+        "annotate_mutations_byGenomicChange",
+        "annotate_mutations_byHGVSg",
+        "annotate_mutations_byHGVSc",
+        "annotate_copyNumberAlterations",
+        "annotate_structuralVariants",
+        "annotate_germline_mutations_byGenomicChange",
+        "annotate_germline_mutations_byHGVSg",
+        "annotate_germline_mutations_byHGVSc",
+        "info",
+        "levels",
+        "levels_sensitive",
+        "levels_resistance",
+        "levels_prognostic",
+        "levels_diagnostic",
+        "utils_cancerGeneList",
+        "utils_allCuratedGenes"
+    )));
 
     private final Logger log = LoggerFactory.getLogger(ApiProxy.class);
 
@@ -102,6 +139,7 @@ public class ApiProxy {
         if (method != HttpMethod.POST) {
             return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED).allow(HttpMethod.POST).build();
         }
+        tagActiveSpan("traffic.protocol", "mcp");
         int limit = applicationProperties.getMcpMaxRequestBytes();
         if (request.getContentLengthLong() > limit) {
             return mcpError(HttpStatus.PAYLOAD_TOO_LARGE, "null", -32003, "MCP request body is too large");
@@ -115,6 +153,12 @@ public class ApiProxy {
 
         byte[] body = requestBody.toByteArray();
         McpMessage message = readMcpMessage(body);
+        if (message.method != null) {
+            tagActiveSpan("mcp.method", normalizeMcpMethod(message.method));
+        }
+        if (message.toolName != null) {
+            tagActiveSpan("mcp.tool.name", normalizeMcpToolName(message.toolName));
+        }
         ResponseEntity<byte[]> response;
         try {
             response = apiProxyService.exchangeMcpRequest(body, request);
@@ -232,7 +276,7 @@ public class ApiProxy {
             if (parser.currentToken() == JsonToken.END_OBJECT && parser.nextToken() == null && "2.0".equals(version)) {
                 String toolName = "tools/call".equals(method) && hasRequestId && name != null && !name.trim().isEmpty()
                     ? name : null;
-                return new McpMessage(id, toolName);
+                return new McpMessage(id, method, toolName);
             }
         } catch (IOException e) {
             // The core server handles malformed JSON-RPC bodies.
@@ -240,12 +284,29 @@ public class ApiProxy {
         return EMPTY_MCP_MESSAGE;
     }
 
+    private void tagActiveSpan(String key, String value) {
+        Span span = GlobalTracer.get().activeSpan();
+        if (span != null) {
+            span.setTag(key, value);
+        }
+    }
+
+    private String normalizeMcpMethod(String method) {
+        return KNOWN_MCP_METHODS.contains(method) ? method : "other";
+    }
+
+    private String normalizeMcpToolName(String toolName) {
+        return KNOWN_MCP_TOOLS.contains(toolName) ? toolName : "other";
+    }
+
     private static class McpMessage {
         private final String id;
+        private final String method;
         private final String toolName;
 
-        McpMessage(String id, String toolName) {
+        McpMessage(String id, String method, String toolName) {
             this.id = id;
+            this.method = method;
             this.toolName = toolName;
         }
     }
