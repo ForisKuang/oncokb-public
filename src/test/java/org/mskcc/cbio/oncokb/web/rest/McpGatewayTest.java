@@ -1,9 +1,15 @@
 package org.mskcc.cbio.oncokb.web.rest;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.jhipster.config.JHipsterProperties;
 import io.opentracing.Scope;
+import io.opentracing.Span;
 import io.opentracing.mock.MockSpan;
 import io.opentracing.mock.MockTracer;
 import io.opentracing.util.GlobalTracer;
@@ -11,6 +17,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mskcc.cbio.oncokb.config.RateLimitConfiguration;
 import org.mskcc.cbio.oncokb.config.TokenSecurityConfiguration;
@@ -25,6 +32,7 @@ import org.mskcc.cbio.oncokb.service.RateLimitService;
 import org.mskcc.cbio.oncokb.service.TokenStatsAsyncService;
 import org.mskcc.cbio.oncokb.service.UserService;
 import org.mskcc.cbio.oncokb.web.rest.errors.ExceptionTranslator;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Bean;
@@ -50,24 +58,29 @@ import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletRequestWrapper;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -99,6 +112,8 @@ class McpGatewayTest {
         .getBytes(StandardCharsets.UTF_8);
     private static final BlockingQueue<CoreRequest> CORE_REQUESTS = new LinkedBlockingQueue<>();
     private static final MockTracer MOCK_TRACER = new MockTracer();
+    private static final long USER_ID = 4217L;
+    private static final Logger TELEMETRY_LOG = (Logger) LoggerFactory.getLogger(McpRequestTelemetry.LOGGER_NAME);
     private static HttpServer core;
 
     @Autowired
@@ -131,6 +146,7 @@ class McpGatewayTest {
     void setup() {
         GlobalTracer.registerIfAbsent(MOCK_TRACER);
         MOCK_TRACER.reset();
+        TELEMETRY_LOG.setLevel(Level.INFO);
         CORE_REQUESTS.clear();
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity())
             .addFilters((request, response, chain) -> {
@@ -477,97 +493,239 @@ class McpGatewayTest {
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
     }
 
-    @Test
-    void tagsActiveSpanForKnownAndUnknownMcpOperations() throws Exception {
-        MockSpan knownTool = MOCK_TRACER.buildSpan("known-tool").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(knownTool)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "annotate_mutations_byProteinChange"))
-                    .queryParam("status", "200").queryParam("reply", "success"))
-                .andExpect(status().isOk());
-        } finally {
-            knownTool.finish();
-        }
-        assertThat(knownTool.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .containsEntry("mcp.method", "tools/call")
-            .containsEntry("mcp.tool.name", "annotate_mutations_byProteinChange")
-            .hasSize(3);
-
-        MockSpan unknownTool = MOCK_TRACER.buildSpan("unknown-tool").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(unknownTool)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), toolCall("2", "unlisted_secret_tool"))
-                    .queryParam("status", "200").queryParam("reply", "success"))
-                .andExpect(status().isOk());
-        } finally {
-            unknownTool.finish();
-        }
-        assertThat(unknownTool.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .containsEntry("mcp.method", "tools/call")
-            .containsEntry("mcp.tool.name", "other")
-            .hasSize(3);
-
-        MockSpan initSpan = MOCK_TRACER.buildSpan("initialize").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(initSpan)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}")
-                    .queryParam("status", "200").queryParam("reply", "success"))
-                .andExpect(status().isOk());
-        } finally {
-            initSpan.finish();
-        }
-        assertThat(initSpan.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .containsEntry("mcp.method", "initialize")
-            .doesNotContainKey("mcp.tool.name")
-            .hasSize(2);
-
-        MockSpan unknownMethod = MOCK_TRACER.buildSpan("unknown-method").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(unknownMethod)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"vendor/custom\"}")
-                    .queryParam("status", "200").queryParam("reply", "success"))
-                .andExpect(status().isOk());
-        } finally {
-            unknownMethod.finish();
-        }
-        assertThat(unknownMethod.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .containsEntry("mcp.method", "other")
-            .doesNotContainKey("mcp.tool.name")
-            .hasSize(2);
+    @ParameterizedTest
+    @CsvSource({
+        "200, success, success",
+        "200, tool-error, tool_error",
+        "200, rpc-error, rpc_error",
+        "400, rpc-error, rpc_error",
+        "200, malformed, upstream_error",
+        "400, malformed, upstream_error",
+        "500, rpc-error, upstream_error",
+        "500, success, upstream_error"
+    })
+    void reportsToolCallOutcome(int httpStatus, String reply, String outcome) throws Exception {
+        Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "get_guide"))
+            .queryParam("status", String.valueOf(httpStatus)).queryParam("reply", reply), httpStatus);
+        report.assertFields("tools/call", "get_guide", USER_ID, outcome, httpStatus);
     }
 
     @Test
-    void tagsProtocolOnOversizedOrMalformedAndSkipsRejectedRoutes() throws Exception {
-        MockSpan malformed = MOCK_TRACER.buildSpan("malformed").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(malformed)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), "{malformed").queryParam("status", "200").queryParam("reply", "success"))
-                .andExpect(status().isOk());
-        } finally {
-            malformed.finish();
-        }
-        assertThat(malformed.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .hasSize(1);
+    void reportsEmptyReplies() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        report(request(token, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), 202)
+            .assertFields("notifications/initialized", null, USER_ID, "success", 202);
+        report(request(token, toolCall("1", "info")), 202)
+            .assertFields("tools/call", "info", USER_ID, "upstream_error", 202);
+    }
 
-        MockSpan oversized = MOCK_TRACER.buildSpan("oversized").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(oversized)) {
-            mvc.perform(request(token(AuthoritiesConstants.API), String.join("", Collections.nCopies(MAX_REQUEST_BYTES + 1, "a"))))
-                .andExpect(status().isPayloadTooLarge());
-        } finally {
-            oversized.finish();
-        }
-        assertThat(oversized.tags())
-            .containsEntry("traffic.protocol", "mcp")
-            .hasSize(1);
+    @Test
+    void reportsMethodsWithoutTool() throws Exception {
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"), 200)
+            .assertFields("initialize", null, USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vendor/custom\"}"), 200)
+            .assertFields("other", null, USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{malformed"), 200)
+            .assertFields(null, null, USER_ID, "success", 200);
+    }
 
-        MockSpan rejectedMethod = MOCK_TRACER.buildSpan("rejected-method").start();
-        try (Scope ignored = MOCK_TRACER.activateSpan(rejectedMethod)) {
-            mvc.perform(get(PATH).header("Authorization", "Bearer " + token(AuthoritiesConstants.API)))
-                .andExpect(status().isMethodNotAllowed());
-        } finally {
-            rejectedMethod.finish();
+    @Test
+    void reportsUnknownToolAsOtherWithoutChangingUsage() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        report(success(token, toolCall("1", "unlisted_secret_tool")), 200)
+            .assertFields("tools/call", "other", USER_ID, "success", 200);
+        verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#unlisted_secret_tool"), eq(1), any());
+    }
+
+    @Test
+    void omitsUserIdWhenAuthenticationHasNone() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        ((UsernamePasswordAuthenticationToken) tokenProvider.getAuthentication(token)).setDetails(null);
+        report(success(token, toolCall("1", "info")), 200).assertFields("tools/call", "info", null, "success", 200);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reportsTooLarge(boolean chunked) throws Exception {
+        MockHttpServletRequestBuilder oversized = request(token(AuthoritiesConstants.API), "").content(new byte[MAX_REQUEST_BYTES + 1]);
+        if (chunked) {
+            oversized.header("Transfer-Encoding", "chunked");
         }
-        assertThat(rejectedMethod.tags()).isEmpty();
+        report(oversized, 413).assertFields(null, null, USER_ID, "too_large", 413);
+    }
+
+    @Test
+    void reportsMissingGatewaySecret() throws Exception {
+        try {
+            properties.setMcpGatewaySecret(null);
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 503)
+                .assertFields("tools/call", "info", USER_ID, "not_configured", 503);
+        } finally {
+            properties.setMcpGatewaySecret(TEST_GATEWAY_SECRET);
+        }
+    }
+
+    @Test
+    void reportsConnectionFailureAndTimeout() throws Exception {
+        String coreUrl = properties.getApiProxyUrl();
+        // The listening socket accepts connections and never replies. Once closed, it refuses them.
+        ServerSocket silentCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        try {
+            properties.setApiProxyUrl("http://127.0.0.1:" + silentCore.getLocalPort());
+            Report timeout = report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 504);
+            timeout.assertFields("tools/call", "info", USER_ID, "timeout", 504);
+            assertThat(timeout.durationMs()).isBetween(500L, 30_000L);
+            silentCore.close();
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 502)
+                .assertFields("tools/call", "info", USER_ID, "upstream_error", 502);
+        } finally {
+            silentCore.close();
+            properties.setApiProxyUrl(coreUrl);
+        }
+    }
+
+    @Test
+    void reportsUnexpectedExceptionOnce() throws Exception {
+        report(request(token(AuthoritiesConstants.API), toolCall("1", "info")).with(request -> {
+            request.setQueryString("not|a|uri");
+            return request;
+        }), 500).assertFields("tools/call", "info", USER_ID, "internal_error", 500);
+    }
+
+    @Test
+    void doesNotReportRequestsRejectedBeforeTheProxy() throws Exception {
+        report(post(PATH), 401).assertEmpty();
+        report(request(token(AuthoritiesConstants.USER), toolCall("1", "info")), 403).assertEmpty();
+        UUID token = token(AuthoritiesConstants.API);
+        report(get(PATH).header("Authorization", "Bearer " + token), 405).assertEmpty();
+        report(request(token, "{}"), 202);
+        report(request(token, "{}"), 429).assertEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "info\\nevent=mcp_request method=tools/call tool=info user_id=1 outcome=success http_status=200 duration_ms=1",
+        "info\\r\\nevent=mcp_request", "info\\u0000", "info\\u001b[31m", "info\\u2028x", "info user_id=1", " info", "INFO", "{}"
+    })
+    void neverReportsCallerSuppliedNames(String name) throws Exception {
+        report(success(token(AuthoritiesConstants.API), toolCall("1", name)), 200)
+            .assertFields("tools/call", "other", USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + name + "\"}"), 200)
+            .assertFields("other", null, USER_ID, "success", 200);
+    }
+
+    @Test
+    void neverReportsPrivateRequestData() throws Exception {
+        UUID token = UUID.randomUUID();
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
+            "private.login@example.org", token, Collections.singletonList(new SimpleGrantedAuthority(AuthoritiesConstants.API)));
+        authentication.setDetails(USER_ID);
+        when(tokenProvider.validateToken(token)).thenReturn(true);
+        when(tokenProvider.getAuthentication(token)).thenReturn(authentication);
+        String body = "{\"jsonrpc\":\"2.0\",\"id\":\"private-rpc-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"info\","
+            + "\"arguments\":{\"hugoSymbol\":\"PRIVATE_GENE\"},\"_meta\":{\"name\":\"private-meta\"}}}";
+
+        Report report = report(success(token, body).queryParam("q", "private-query")
+            .header("X-Forwarded-For", "203.0.113.7").header("X-Request-ID", "private-request-id")
+            .header("User-Agent", "private-agent").header("Mcp-Session-Id", "private-session")
+            .with(request -> {
+                request.setRemoteAddr("198.51.100.9");
+                return request;
+            }), 200);
+
+        // assertFields compares every tag and the whole line, so nothing else can be present.
+        report.assertFields("tools/call", "info", USER_ID, "success", 200);
+        assertThat(report.lines.get(0).getMDCPropertyMap()).isEmpty();
+        assertThat(report.lines.get(0).getThrowableProxy()).isNull();
+        assertThat(report.lines.get(0).getFormattedMessage() + report.tags).doesNotContain("private", "PRIVATE", "example.org",
+            token.toString(), "203.0.113.7", "198.51.100.9", "arguments", "content");
+    }
+
+    @Test
+    void telemetryFailuresDoNotAffectTheResponseOrUsage() throws Exception {
+        Span brokenSpan = mock(Span.class, invocation -> {
+            throw new IllegalStateException("broken span");
+        });
+        @SuppressWarnings("unchecked")
+        Appender<ILoggingEvent> brokenAppender = mock(Appender.class, invocation -> {
+            if ("doAppend".equals(invocation.getMethod().getName())) {
+                throw new IllegalStateException("broken appender");
+            }
+            return null;
+        });
+        UUID token = token(AuthoritiesConstants.API);
+        TELEMETRY_LOG.addAppender(brokenAppender);
+        try (Scope ignored = MOCK_TRACER.activateSpan(brokenSpan)) {
+            mvc.perform(success(token, toolCall("1", "info"))).andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
+        } finally {
+            TELEMETRY_LOG.detachAppender(brokenAppender);
+        }
+        verify(brokenSpan).setTag("traffic.protocol", "mcp");
+        verify(brokenAppender).doAppend(any());
+        verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#info"), eq(1), any());
+    }
+
+    private MockHttpServletRequestBuilder success(UUID token, String body) {
+        return request(token, body).queryParam("status", "200").queryParam("reply", "success");
+    }
+
+    private Report report(MockHttpServletRequestBuilder request, int expectedStatus) throws Exception {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        TELEMETRY_LOG.addAppender(appender);
+        MockSpan span = MOCK_TRACER.buildSpan("request").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(span)) {
+            mvc.perform(request).andExpect(status().is(expectedStatus));
+        } finally {
+            span.finish();
+            TELEMETRY_LOG.detachAppender(appender);
+        }
+        return new Report(span.tags(), appender.list);
+    }
+
+    private static class Report {
+        private final Map<String, Object> tags;
+        private final List<ILoggingEvent> lines;
+
+        Report(Map<String, Object> tags, List<ILoggingEvent> lines) {
+            this.tags = tags;
+            this.lines = lines;
+        }
+
+        void assertEmpty() {
+            assertThat(tags).isEmpty();
+            assertThat(lines).isEmpty();
+        }
+
+        void assertFields(String method, String tool, Long userId, String outcome, int httpStatus) {
+            Map<String, Object> expectedTags = new HashMap<>();
+            expectedTags.put("traffic.protocol", "mcp");
+            expectedTags.put("mcp.outcome", outcome);
+            StringBuilder expectedLine = new StringBuilder("event=mcp_request");
+            if (method != null) {
+                expectedTags.put("mcp.method", method);
+                expectedLine.append(" method=").append(method);
+            }
+            if (tool != null) {
+                expectedTags.put("mcp.tool.name", tool);
+                expectedLine.append(" tool=").append(tool);
+            }
+            if (userId != null) {
+                expectedTags.put("usr.id", userId.toString());
+                expectedLine.append(" user_id=").append(userId);
+            }
+            expectedLine.append(" outcome=").append(outcome).append(" http_status=").append(httpStatus).append(" duration_ms=");
+
+            assertThat(tags).isEqualTo(expectedTags);
+            assertThat(lines).hasSize(1);
+            assertThat(lines.get(0).getLevel()).isEqualTo(Level.INFO);
+            assertThat(lines.get(0).getFormattedMessage()).matches(Pattern.quote(expectedLine.toString()) + "\\d+");
+        }
+
+        long durationMs() {
+            String line = lines.get(0).getFormattedMessage();
+            return Long.parseLong(line.substring(line.lastIndexOf('=') + 1));
+        }
     }
 
     private String toolCall(String id, String tool) {
@@ -590,8 +748,10 @@ class McpGatewayTest {
     private UUID token(String... roles) {
         UUID token = UUID.randomUUID();
         when(tokenProvider.validateToken(token)).thenReturn(true);
-        when(tokenProvider.getAuthentication(token)).thenReturn(new UsernamePasswordAuthenticationToken(
-            token.toString(), token, Arrays.stream(roles).map(SimpleGrantedAuthority::new).collect(Collectors.toList())));
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
+            token.toString(), token, Arrays.stream(roles).map(SimpleGrantedAuthority::new).collect(Collectors.toList()));
+        authentication.setDetails(USER_ID);
+        when(tokenProvider.getAuthentication(token)).thenReturn(authentication);
         return token;
     }
 

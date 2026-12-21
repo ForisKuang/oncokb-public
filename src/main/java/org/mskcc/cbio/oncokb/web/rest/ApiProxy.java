@@ -6,8 +6,6 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import io.opentracing.Span;
-import io.opentracing.util.GlobalTracer;
 import org.apache.http.conn.ConnectTimeoutException;
 import org.mskcc.cbio.oncokb.config.application.ApplicationProperties;
 import org.mskcc.cbio.oncokb.domain.Token;
@@ -16,6 +14,7 @@ import org.mskcc.cbio.oncokb.security.AuthoritiesConstants;
 import org.mskcc.cbio.oncokb.security.SecurityUtils;
 import org.mskcc.cbio.oncokb.security.uuid.TokenProvider;
 import org.mskcc.cbio.oncokb.service.*;
+import org.mskcc.cbio.oncokb.web.rest.McpRequestTelemetry.Outcome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,11 +43,8 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -59,38 +55,6 @@ public class ApiProxy {
     private static final String MCP_PATH = "/api/v1/mcp";
     private static final JsonFactory MCP_JSON = new JsonFactory();
     private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null, null);
-    private static final Set<String> KNOWN_MCP_METHODS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-        "initialize",
-        "notifications/initialized",
-        "notifications/cancelled",
-        "ping",
-        "tools/list",
-        "tools/call",
-        "resources/list",
-        "resources/templates/list",
-        "resources/read",
-        "prompts/list",
-        "prompts/get"
-    )));
-    private static final Set<String> KNOWN_MCP_TOOLS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-        "annotate_mutations_byProteinChange",
-        "annotate_mutations_byGenomicChange",
-        "annotate_mutations_byHGVSg",
-        "annotate_mutations_byHGVSc",
-        "annotate_copyNumberAlterations",
-        "annotate_structuralVariants",
-        "annotate_germline_mutations_byGenomicChange",
-        "annotate_germline_mutations_byHGVSg",
-        "annotate_germline_mutations_byHGVSc",
-        "info",
-        "levels",
-        "levels_sensitive",
-        "levels_resistance",
-        "levels_prognostic",
-        "levels_diagnostic",
-        "utils_cancerGeneList",
-        "utils_allCuratedGenes"
-    )));
 
     private final Logger log = LoggerFactory.getLogger(ApiProxy.class);
 
@@ -139,41 +103,54 @@ public class ApiProxy {
         if (method != HttpMethod.POST) {
             return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED).allow(HttpMethod.POST).build();
         }
-        tagActiveSpan("traffic.protocol", "mcp");
+        McpRequestTelemetry telemetry = new McpRequestTelemetry();
+        // An exception leaves this at 500, which is what the exception translator returns.
+        int status = HttpStatus.INTERNAL_SERVER_ERROR.value();
+        try {
+            ResponseEntity<byte[]> response = forwardMcp(request, telemetry);
+            status = response.getStatusCodeValue();
+            return response;
+        } finally {
+            telemetry.complete(status);
+        }
+    }
+
+    private ResponseEntity<byte[]> forwardMcp(HttpServletRequest request, McpRequestTelemetry telemetry)
+        throws IOException, URISyntaxException {
         int limit = applicationProperties.getMcpMaxRequestBytes();
         if (request.getContentLengthLong() > limit) {
+            telemetry.outcome(Outcome.TOO_LARGE);
             return mcpError(HttpStatus.PAYLOAD_TOO_LARGE, "null", -32003, "MCP request body is too large");
         }
         ByteArrayOutputStream requestBody = new ByteArrayOutputStream();
         // The range includes one extra byte to detect overflow when the size is unknown.
         StreamUtils.copyRange(request.getInputStream(), requestBody, 0, limit);
         if (requestBody.size() > limit) {
+            telemetry.outcome(Outcome.TOO_LARGE);
             return mcpError(HttpStatus.PAYLOAD_TOO_LARGE, "null", -32003, "MCP request body is too large");
         }
 
         byte[] body = requestBody.toByteArray();
         McpMessage message = readMcpMessage(body);
-        if (message.method != null) {
-            tagActiveSpan("mcp.method", normalizeMcpMethod(message.method));
-        }
-        if (message.toolName != null) {
-            tagActiveSpan("mcp.tool.name", normalizeMcpToolName(message.toolName));
-        }
+        telemetry.message(message.method, message.toolName);
         ResponseEntity<byte[]> response;
         try {
             response = apiProxyService.exchangeMcpRequest(body, request);
         } catch (ApiProxyService.MissingMcpGatewaySecretException e) {
+            telemetry.outcome(Outcome.NOT_CONFIGURED);
             return mcpError(HttpStatus.SERVICE_UNAVAILABLE, message.id, -32004, "MCP gateway is unavailable");
         } catch (RestClientException e) {
             if (e.contains(SocketTimeoutException.class) && !e.contains(ConnectTimeoutException.class)) {
+                telemetry.outcome(Outcome.TIMEOUT);
                 return mcpError(HttpStatus.GATEWAY_TIMEOUT, message.id, -32001, "OncoKB core response timed out");
             }
+            telemetry.outcome(Outcome.UPSTREAM_ERROR);
             return mcpError(HttpStatus.BAD_GATEWAY, message.id, -32000, "OncoKB core request failed");
         }
 
-        if (message.toolName != null
-            && HttpStatus.Series.resolve(response.getStatusCodeValue()) == HttpStatus.Series.SUCCESSFUL
-            && isSuccessfulMcpReply(response.getBody())) {
+        Outcome outcome = mcpOutcome(response, message.toolName != null);
+        telemetry.outcome(outcome);
+        if (message.toolName != null && outcome == Outcome.SUCCESS) {
             String resource = tokenResource(request) + "#" + message.toolName;
             // The existing usage resource column is varchar(255).
             if (resource.length() <= 255) {
@@ -183,13 +160,25 @@ public class ApiProxy {
         return response;
     }
 
-    private boolean isSuccessfulMcpReply(byte[] body) {
+    private Outcome mcpOutcome(ResponseEntity<byte[]> response, boolean toolCall) {
+        HttpStatus.Series series = HttpStatus.Series.resolve(response.getStatusCodeValue());
+        byte[] body = response.getBody();
+        if (series == HttpStatus.Series.SUCCESSFUL) {
+            // The core acknowledges notifications with an empty body, but a tool call needs a reply.
+            return !toolCall && (body == null || body.length == 0) ? Outcome.SUCCESS : readMcpReply(body);
+        }
+        return series == HttpStatus.Series.CLIENT_ERROR && readMcpReply(body) == Outcome.RPC_ERROR
+            ? Outcome.RPC_ERROR : Outcome.UPSTREAM_ERROR;
+    }
+
+    /** Usage is recorded only for SUCCESS. A reply that is not valid JSON-RPC is an UPSTREAM_ERROR. */
+    private Outcome readMcpReply(byte[] body) {
         if (body == null || body.length == 0) {
-            return false;
+            return Outcome.UPSTREAM_ERROR;
         }
         try (JsonParser parser = MCP_JSON.createParser(body)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
-                return false;
+                return Outcome.UPSTREAM_ERROR;
             }
             boolean jsonRpc = false;
             boolean hasResult = false;
@@ -197,7 +186,7 @@ public class ApiProxy {
                 String field = parser.getCurrentName();
                 JsonToken value = parser.nextToken();
                 if ("error".equals(field)) {
-                    return false;
+                    return Outcome.RPC_ERROR;
                 }
                 if ("jsonrpc".equals(field)) {
                     jsonRpc = value == JsonToken.VALUE_STRING && "2.0".equals(parser.getText());
@@ -205,15 +194,16 @@ public class ApiProxy {
                 if ("result".equals(field)) {
                     hasResult = true;
                     if (value == JsonToken.START_OBJECT && hasMcpToolError(parser)) {
-                        return false;
+                        return Outcome.TOOL_ERROR;
                     }
                 }
                 parser.skipChildren();
             }
-            return jsonRpc && hasResult && parser.currentToken() == JsonToken.END_OBJECT && parser.nextToken() == null;
+            return jsonRpc && hasResult && parser.currentToken() == JsonToken.END_OBJECT && parser.nextToken() == null
+                ? Outcome.SUCCESS : Outcome.UPSTREAM_ERROR;
         } catch (IOException e) {
             // An invalid reply is forwarded without recording usage.
-            return false;
+            return Outcome.UPSTREAM_ERROR;
         }
     }
 
@@ -282,21 +272,6 @@ public class ApiProxy {
             // The core server handles malformed JSON-RPC bodies.
         }
         return EMPTY_MCP_MESSAGE;
-    }
-
-    private void tagActiveSpan(String key, String value) {
-        Span span = GlobalTracer.get().activeSpan();
-        if (span != null) {
-            span.setTag(key, value);
-        }
-    }
-
-    private String normalizeMcpMethod(String method) {
-        return KNOWN_MCP_METHODS.contains(method) ? method : "other";
-    }
-
-    private String normalizeMcpToolName(String toolName) {
-        return KNOWN_MCP_TOOLS.contains(toolName) ? toolName : "other";
     }
 
     private static class McpMessage {
