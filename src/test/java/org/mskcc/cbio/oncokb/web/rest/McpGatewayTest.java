@@ -39,6 +39,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.context.TestPropertySource;
@@ -115,6 +116,8 @@ class McpGatewayTest {
     private static final long USER_ID = 4217L;
     private static final Logger TELEMETRY_LOG = (Logger) LoggerFactory.getLogger(McpRequestTelemetry.LOGGER_NAME);
     private static HttpServer core;
+    /** Sent by the test core for reply=custom. */
+    private static volatile byte[] customReply;
 
     @Autowired
     private WebApplicationContext context;
@@ -510,6 +513,59 @@ class McpGatewayTest {
         report.assertFields("tools/call", "get_guide", USER_ID, outcome, httpStatus);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // error is not an object
+        "{'jsonrpc':'2.0','id':1,'error':null}",
+        "{'jsonrpc':'2.0','id':1,'error':'failed'}",
+        // missing or wrong version
+        "{'error':null}",
+        "{'id':1,'error':{'code':-32602}}",
+        "{'jsonrpc':'1.0','id':1,'error':{'code':-32602}}",
+        "{'result':{'isError':true}}",
+        "{'jsonrpc':'1.0','id':1,'result':{'isError':true}}",
+        // truncated
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}",
+        // trailing content
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}} {}",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}} x",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}} {}",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}} x",
+        // both result and error
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':false},'error':{'code':-32602}}",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602},'result':{'isError':true}}",
+        "{'jsonrpc':'2.0','id':1,'result':{'content':[]},'error':null}"
+    })
+    void reportsInvalidErrorRepliesAsUpstreamError(String reply) throws Exception {
+        assertUncountedReply(reply, "upstream_error");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "rpc_error  | {'jsonrpc':'2.0','id':1,'error':{'code':-32602,'message':'no','data':{'result':{'isError':true}}}}",
+        "rpc_error  | {'error':{'data':[{'jsonrpc':'1.0'}],'code':-32602},'id':1,'jsonrpc':'2.0'}",
+        "tool_error | {'jsonrpc':'2.0','id':1,'result':{'isError':true,'content':[{'a':{'isError':false}}],'x':{'error':{}}}}",
+        "tool_error | {'jsonrpc':'2.0','id':1,'result':{'content':[{'a':{'isError':false}}],'x':{'error':{}},'isError':true}}",
+        "tool_error | {'result':{'isError':true,'x':{'jsonrpc':'1.0','y':[{}]}},'id':1,'jsonrpc':'2.0'}"
+    })
+    void reportsValidErrorReplies(String outcome, String reply) throws Exception {
+        assertUncountedReply(reply, outcome);
+    }
+
+    private void assertUncountedReply(String reply, String outcome) throws Exception {
+        customReply = reply.replace('\'', '"').getBytes(StandardCharsets.UTF_8);
+        Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "info"))
+            .queryParam("status", "200").queryParam("reply", "custom"), 200);
+        report.assertFields("tools/call", "info", USER_ID, outcome, 200);
+        assertThat(report.response.getContentAsByteArray()).isEqualTo(customReply);
+        assertThat(report.response.getContentType()).isEqualTo(JSON);
+        assertThat(report.response.getHeader("Mcp-Session-Id")).isEqualTo("from-core");
+        verifyNoInteractions(tokenStats);
+    }
+
     @Test
     void reportsEmptyReplies() throws Exception {
         UUID token = token(AuthoritiesConstants.API);
@@ -675,21 +731,23 @@ class McpGatewayTest {
         TELEMETRY_LOG.addAppender(appender);
         MockSpan span = MOCK_TRACER.buildSpan("request").start();
         try (Scope ignored = MOCK_TRACER.activateSpan(span)) {
-            mvc.perform(request).andExpect(status().is(expectedStatus));
+            MockHttpServletResponse response = mvc.perform(request).andExpect(status().is(expectedStatus)).andReturn().getResponse();
+            return new Report(span.tags(), appender.list, response);
         } finally {
             span.finish();
             TELEMETRY_LOG.detachAppender(appender);
         }
-        return new Report(span.tags(), appender.list);
     }
 
     private static class Report {
         private final Map<String, Object> tags;
         private final List<ILoggingEvent> lines;
+        private final MockHttpServletResponse response;
 
-        Report(Map<String, Object> tags, List<ILoggingEvent> lines) {
+        Report(Map<String, Object> tags, List<ILoggingEvent> lines, MockHttpServletResponse response) {
             this.tags = tags;
             this.lines = lines;
+            this.response = response;
         }
 
         void assertEmpty() {
@@ -736,6 +794,8 @@ class McpGatewayTest {
         switch (reply) {
             case "success":
                 return SUCCESS;
+            case "custom":
+                return customReply;
             case "tool-error":
                 return TOOL_ERROR;
             case "malformed":

@@ -171,7 +171,10 @@ public class ApiProxy {
             ? Outcome.RPC_ERROR : Outcome.UPSTREAM_ERROR;
     }
 
-    /** Usage is recorded only for SUCCESS. A reply that is not valid JSON-RPC is an UPSTREAM_ERROR. */
+    /**
+     * Usage is recorded only for SUCCESS. The whole reply is read before it is classified. A reply that is not valid
+     * JSON-RPC, including one with both a result and an error, is an UPSTREAM_ERROR.
+     */
     private Outcome readMcpReply(byte[] body) {
         if (body == null || body.length == 0) {
             return Outcome.UPSTREAM_ERROR;
@@ -182,11 +185,15 @@ public class ApiProxy {
             }
             boolean jsonRpc = false;
             boolean hasResult = false;
+            boolean hasToolError = false;
+            boolean hasError = false;
+            boolean isErrorObject = false;
             while (parser.nextToken() == JsonToken.FIELD_NAME) {
                 String field = parser.getCurrentName();
                 JsonToken value = parser.nextToken();
                 if ("error".equals(field)) {
-                    return Outcome.RPC_ERROR;
+                    hasError = true;
+                    isErrorObject = value == JsonToken.START_OBJECT;
                 }
                 if ("jsonrpc".equals(field)) {
                     jsonRpc = value == JsonToken.VALUE_STRING && "2.0".equals(parser.getText());
@@ -194,28 +201,37 @@ public class ApiProxy {
                 if ("result".equals(field)) {
                     hasResult = true;
                     if (value == JsonToken.START_OBJECT && hasMcpToolError(parser)) {
-                        return Outcome.TOOL_ERROR;
+                        hasToolError = true;
                     }
                 }
                 parser.skipChildren();
             }
-            return jsonRpc && hasResult && parser.currentToken() == JsonToken.END_OBJECT && parser.nextToken() == null
-                ? Outcome.SUCCESS : Outcome.UPSTREAM_ERROR;
+            boolean complete = parser.currentToken() == JsonToken.END_OBJECT && parser.nextToken() == null;
+            // A valid reply has exactly one of result and error.
+            if (!jsonRpc || !complete || hasResult == hasError) {
+                return Outcome.UPSTREAM_ERROR;
+            }
+            if (hasError) {
+                return isErrorObject ? Outcome.RPC_ERROR : Outcome.UPSTREAM_ERROR;
+            }
+            return hasToolError ? Outcome.TOOL_ERROR : Outcome.SUCCESS;
         } catch (IOException e) {
             // An invalid reply is forwarded without recording usage.
             return Outcome.UPSTREAM_ERROR;
         }
     }
 
+    /** Reads the result object to its end, so the caller can continue with the next field. */
     private boolean hasMcpToolError(JsonParser parser) throws IOException {
+        boolean toolError = false;
         while (parser.nextToken() == JsonToken.FIELD_NAME) {
             String field = parser.getCurrentName();
             if (parser.nextToken() == JsonToken.VALUE_TRUE && "isError".equals(field)) {
-                return true;
+                toolError = true;
             }
             parser.skipChildren();
         }
-        return false;
+        return toolError;
     }
 
     private ResponseEntity<byte[]> mcpError(HttpStatus status, String id, int code, String message) {
