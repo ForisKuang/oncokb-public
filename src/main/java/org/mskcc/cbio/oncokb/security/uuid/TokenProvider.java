@@ -140,7 +140,11 @@ public class TokenProvider implements InitializingBean {
                 .map(authority -> new SimpleGrantedAuthority(authority.getName()))
                 .collect(Collectors.toList());
 
-        return new UsernamePasswordAuthenticationToken(user.get().getLogin(), token, authorities);
+        UsernamePasswordAuthenticationToken authentication =
+            new UsernamePasswordAuthenticationToken(user.get().getLogin(), token, authorities);
+        // Read by SecurityUtils.getCurrentUserId, so callers do not have to load the user again.
+        authentication.setDetails(user.get().getId());
+        return authentication;
     }
 
     public boolean validateToken(UUID tokenValue) {
