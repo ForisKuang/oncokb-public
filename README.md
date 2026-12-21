@@ -198,8 +198,8 @@ The span tags need no extra Datadog agent setting. The injected Java agent regis
 
    | Metric | Type | Value | Group by (tag name) |
    |---|---|---|---|
-   | `oncokb_mcp.request.calls` | count | number of logs | `env` (`env`), `@mcp.tool.name` (`tool`), `@mcp.method` (`method`), `@mcp.outcome` (`outcome`) |
-   | `oncokb_mcp.request.duration_ms` | distribution, with percentiles | `@mcp.duration_ms` | same as above |
+   | `oncokb_mcp.gateway.calls` | count | number of logs | `env` (`env`), `@mcp.tool.name` (`tool`), `@mcp.method` (`method`), `@mcp.outcome` (`outcome`) |
+   | `oncokb_mcp.gateway.duration_ms` | distribution, with percentiles | `@mcp.duration_ms` | same as above |
 
    Do not add the user ID to a metric. Each user would create new custom metric series.
 
@@ -209,10 +209,10 @@ The examples use prod. For beta, use `env:eks-beta-oncokb`.
 
 | Question | Where | Query |
 |---|---|---|
-| QPS | Metrics | `sum:oncokb_mcp.request.calls{env:eks-prod-oncokb}.as_rate()` |
-| QPS by tool | Metrics | `sum:oncokb_mcp.request.calls{env:eks-prod-oncokb,method:tools/call} by {tool}.as_rate()` |
-| Calls by outcome | Metrics | `sum:oncokb_mcp.request.calls{env:eks-prod-oncokb} by {outcome}.as_count()` |
-| p95 latency by tool | Metrics | `p95:oncokb_mcp.request.duration_ms{env:eks-prod-oncokb,method:tools/call} by {tool}` |
+| QPS | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb}.as_rate()` |
+| QPS by tool | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb,method:tools/call} by {tool}.as_rate()` |
+| Calls by outcome | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb} by {outcome}.as_count()` |
+| p95 latency by tool | Metrics | `p95:oncokb_mcp.gateway.duration_ms{env:eks-prod-oncokb,method:tools/call} by {tool}` |
 | Unique users | Log analytics | Search `service:oncokb-public env:eks-prod-oncokb @evt.name:mcp_request`, show the unique count of `@usr.id` |
 | Top users | Log analytics | Same search, show the count of logs grouped by `@usr.id`, as a top list |
 | QPS by user | Log analytics | Same search and grouping, as a time series with a 1 minute interval; divide the count by 60 |
