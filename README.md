@@ -196,10 +196,12 @@ The span tags need no extra Datadog agent setting. The injected Java agent regis
 3. Create facets for `@usr.id`, `@mcp.method`, `@mcp.tool.name` and `@mcp.outcome`.
 4. Create two log-based metrics with the filter `service:oncokb-public @evt.name:mcp_request`:
 
-   | Metric | Type | Value | Group by (tag name) |
+   | Metric | Type | Value | Group by |
    |---|---|---|---|
-   | `oncokb_mcp.gateway.calls` | count | number of logs | `env` (`env`), `@mcp.tool.name` (`tool`), `@mcp.method` (`method`), `@mcp.outcome` (`outcome`) |
+   | `oncokb_mcp.gateway.calls` | count | number of logs | `env`, `@mcp.tool.name`, `@mcp.method`, `@mcp.outcome` |
    | `oncokb_mcp.gateway.duration_ms` | distribution, with percentiles | `@mcp.duration_ms` | same as above |
+
+   The metric tags have the same names without the `@`, for example `mcp.tool.name`.
 
    Do not add the user ID to a metric. Each user would create new custom metric series.
 
@@ -210,9 +212,9 @@ The examples use prod. For beta, use `env:eks-beta-oncokb`.
 | Question | Where | Query |
 |---|---|---|
 | QPS | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb}.as_rate()` |
-| QPS by tool | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb,method:tools/call} by {tool}.as_rate()` |
-| Calls by outcome | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb} by {outcome}.as_count()` |
-| p95 latency by tool | Metrics | `p95:oncokb_mcp.gateway.duration_ms{env:eks-prod-oncokb,method:tools/call} by {tool}` |
+| QPS by tool | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb,mcp.method:tools/call} by {mcp.tool.name}.as_rate()` |
+| Calls by outcome | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb} by {mcp.outcome}.as_count()` |
+| p95 latency by tool | Metrics | `p95:oncokb_mcp.gateway.duration_ms{env:eks-prod-oncokb,mcp.method:tools/call} by {mcp.tool.name}` |
 | Unique users | Log analytics | Search `service:oncokb-public env:eks-prod-oncokb @evt.name:mcp_request`, show the unique count of `@usr.id` |
 | Top users | Log analytics | Same search, show the count of logs grouped by `@usr.id`, as a top list |
 | QPS by user | Log analytics | Same search and grouping, as a time series with a 1 minute interval; divide the count by 60 |
