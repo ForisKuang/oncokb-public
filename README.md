@@ -126,6 +126,8 @@ Use a Kubernetes Secret to supply the same value of at least 32 characters to
 the gateway's `application.mcp-gateway-secret` property (via
 `APPLICATION_MCPGATEWAYSECRET`) and the core's `mcp.gateway_secret` setting.
 The gateway authenticates upstream MCP requests with `X-OncoKB-Gateway-Token`.
+It always calls `/api/v1/mcp` under `application.api-proxy-url` and does not
+forward the caller's query string.
 A missing or blank gateway secret returns HTTP 503 for MCP requests. Core
 enforcement is delivered separately in the OncoKB core repository.
 Usage for eligible successful MCP tool calls is always recorded when the gateway

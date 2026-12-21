@@ -48,6 +48,7 @@ import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.test.context.web.WebAppConfiguration;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.util.StreamUtils;
 import org.springframework.web.context.WebApplicationContext;
@@ -75,6 +76,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -116,7 +118,9 @@ class McpGatewayTest {
     private static final long USER_ID = 4217L;
     private static final Logger TELEMETRY_LOG = (Logger) LoggerFactory.getLogger(McpRequestTelemetry.LOGGER_NAME);
     private static HttpServer core;
-    /** Sent by the test core for reply=custom. */
+    /** The test core's next reply. It is used once; without one the core sends an empty 202. */
+    private static final AtomicReference<CoreReply> NEXT_REPLY = new AtomicReference<>();
+    /** Sent by the test core for the "custom" reply. */
     private static volatile byte[] customReply;
 
     @Autowired
@@ -151,6 +155,7 @@ class McpGatewayTest {
         MOCK_TRACER.reset();
         TELEMETRY_LOG.setLevel(Level.INFO);
         CORE_REQUESTS.clear();
+        NEXT_REPLY.set(null);
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity())
             .addFilters((request, response, chain) -> {
                 HttpServletRequest httpRequest = (HttpServletRequest) request;
@@ -187,7 +192,7 @@ class McpGatewayTest {
     @ParameterizedTest
     @ValueSource(strings = {AuthoritiesConstants.PUBLIC_WEBSITE, AuthoritiesConstants.USER, AuthoritiesConstants.ADMIN})
     void rejectsOtherBearerTokens(String role) throws Exception {
-        mvc.perform(request(token(role), toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(role), toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
@@ -204,13 +209,13 @@ class McpGatewayTest {
     @Test
     void rejectsServiceAccountForMcpButPermitsAnnotation() throws Exception {
         UUID token = token(AuthoritiesConstants.ROLE_SERVICE_ACCOUNT);
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
 
         mvc.perform(get("/api/v1/annotate/mutations/byProteinChange")
-                .header("Authorization", "Bearer " + token).queryParam("status", "200"))
+                .header("Authorization", "Bearer " + token).with(coreReplies(200, "rpc-error")))
             .andExpect(status().isOk());
         assertThat(CORE_REQUESTS).hasSize(1);
     }
@@ -218,7 +223,7 @@ class McpGatewayTest {
     @Test
     void rejectsServiceAccountWithApiAuthority() throws Exception {
         UUID token = token(AuthoritiesConstants.ROLE_SERVICE_ACCOUNT, AuthoritiesConstants.API);
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
@@ -246,7 +251,7 @@ class McpGatewayTest {
         UUID token = token(AuthoritiesConstants.API);
         byte[] body = (" { \"jsonrpc\":\"2.0\", \"method\":\"ping\", \"params\":{\"sample\":\"β\"} }\n")
             .getBytes(StandardCharsets.UTF_8);
-        mvc.perform(post(PATH).queryParam("status", String.valueOf(upstreamStatus))
+        mvc.perform(post(PATH).with(coreReplies(upstreamStatus, "rpc-error"))
                 .header("Authorization", "Bearer " + token).contentType(JSON)
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", "2025-03-26")
@@ -279,7 +284,7 @@ class McpGatewayTest {
             properties.setMcpGatewaySecret(blank ? "  " : null);
             mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
                     .header(GATEWAY_TOKEN_HEADER, "client-supplied-value")
-                    .queryParam("status", "200").queryParam("reply", "success"))
+                    .with(coreReplies(200, "success")))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.jsonrpc").value("2.0"))
@@ -292,9 +297,35 @@ class McpGatewayTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"status=500&reply=x", "", "a=%2F..%2Fother", "@example.org/", "not|a|uri", "a#b"})
+    void neverForwardsQueryString(String query) throws Exception {
+        for (String contextPath : new String[] {"", "/ctx"}) {
+            mvc.perform(post(contextPath + PATH).contextPath(contextPath)
+                    .header("Authorization", "Bearer " + token(AuthoritiesConstants.API))
+                    .contentType(MediaType.APPLICATION_JSON).content(toolCall("1", "info"))
+                    .with(coreReplies(200, "success")).with(request -> {
+                        request.setQueryString(query);
+                        return request;
+                    }))
+                .andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
+            assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).uri).isEqualTo("/api/v1/mcp");
+        }
+        assertThat(CORE_REQUESTS).isEmpty();
+    }
+
+    @Test
+    void stillForwardsRestQueryString() throws Exception {
+        mvc.perform(get("/api/v1/annotate/mutations/byProteinChange").queryParam("hugoSymbol", "BRAF")
+                .header("Authorization", "Bearer " + token(AuthoritiesConstants.API)).with(coreReplies(200, "success")))
+            .andExpect(status().isOk());
+        assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).uri)
+            .isEqualTo("/api/v1/annotate/mutations/byProteinChange?hugoSymbol=BRAF");
+    }
+
     @Test
     void dropsAllowListedHeadersNominatedByConnection() throws Exception {
-        mvc.perform(request(token(AuthoritiesConstants.API), "{}").queryParam("status", "200")
+        mvc.perform(request(token(AuthoritiesConstants.API), "{}").with(coreReplies(200, "rpc-error"))
                 .header("Mcp-Session-Id", "hop-by-hop"))
             .andExpect(status().isOk())
             .andExpect(header().doesNotExist("Mcp-Session-Id"))
@@ -390,8 +421,10 @@ class McpGatewayTest {
         mvc.perform(request(token, "")).andExpect(status().isAccepted())
             .andExpect(header().string("x-ratelimit-remaining", "1"));
         mvc.perform(request(token, "")).andExpect(status().isAccepted());
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isTooManyRequests()).andExpect(header().exists("x-ratelimit-reset"));
+        // The rejected request never reached the core, so its reply is still waiting.
+        assertThat(NEXT_REPLY.getAndSet(null)).isNotNull();
         verifyNoInteractions(tokenStats);
         mvc.perform(request(token(AuthoritiesConstants.API), "")).andExpect(status().isAccepted());
         assertThat(CORE_REQUESTS).hasSize(3);
@@ -406,7 +439,7 @@ class McpGatewayTest {
             ReflectionTestUtils.invokeMethod(apiProxy, "initTokenUsageCheckWhitelist");
             UUID token = token(AuthoritiesConstants.API);
             for (String tool : new String[] {"annotate_mutation", "get_levels"}) {
-                mvc.perform(request(token, toolCall("1", tool)).queryParam("status", "200").queryParam("reply", "success"))
+                mvc.perform(request(token, toolCall("1", tool)).with(coreReplies(200, "success")))
                     .andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
                 verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#" + tool), eq(1), any());
             }
@@ -421,7 +454,7 @@ class McpGatewayTest {
     @ValueSource(strings = {"1.25", "null", "\"call-id\"", "false", "{\"client\":1}"})
     void countsToolsCallWithAnyPresentId(String id) throws Exception {
         UUID token = token(AuthoritiesConstants.API);
-        mvc.perform(request(token, toolCall(id, "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall(id, "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#get_levels"), eq(1), any());
     }
@@ -430,7 +463,7 @@ class McpGatewayTest {
     @ValueSource(ints = {400, 500})
     void skipsUsageOnHttpErrorsEvenWithSuccessfulRpcBody(int upstreamStatus) throws Exception {
         mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
-                .queryParam("status", String.valueOf(upstreamStatus)).queryParam("reply", "success"))
+                .with(coreReplies(upstreamStatus, "success")))
             .andExpect(status().is(upstreamStatus)).andExpect(content().bytes(SUCCESS));
         verifyNoInteractions(tokenStats);
     }
@@ -439,7 +472,7 @@ class McpGatewayTest {
     @ValueSource(strings = {"rpc-error", "tool-error", "malformed"})
     void skipsUsageOnUnsuccessfulRpcRepliesWithHttp200(String reply) throws Exception {
         mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
-                .queryParam("status", "200").queryParam("reply", reply))
+                .with(coreReplies(200, reply)))
             .andExpect(status().isOk()).andExpect(content().bytes(coreReply(reply)));
         verifyNoInteractions(tokenStats);
     }
@@ -460,7 +493,7 @@ class McpGatewayTest {
         for (String name : new String[] {tool, tool + "a"}) {
             mvc.perform(post(pathWithContext).contextPath("/ctx").header("Authorization", "Bearer " + token)
                     .contentType(MediaType.APPLICATION_JSON).content(toolCall("1", name))
-                    .queryParam("status", "200").queryParam("reply", "success"))
+                    .with(coreReplies(200, "success")))
                 .andExpect(status().isOk());
         }
         verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq(prefix + tool), eq(1), any());
@@ -480,7 +513,7 @@ class McpGatewayTest {
         "{malformed", " ", "", "null"
     })
     void excludesNonToolMessagesAndForwardsMalformedBodies(String body) throws Exception {
-        mvc.perform(request(token(AuthoritiesConstants.API), body).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(AuthoritiesConstants.API), body).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verifyNoInteractions(tokenStats);
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
@@ -490,7 +523,7 @@ class McpGatewayTest {
     void forwardsDeeplyNestedMalformedBodyWithoutRecordingUsage() throws Exception {
         String nested = String.join("", Collections.nCopies(20000, "["));
         String body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"arguments\":" + nested;
-        mvc.perform(request(token(AuthoritiesConstants.API), body).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(AuthoritiesConstants.API), body).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verifyNoInteractions(tokenStats);
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
@@ -509,7 +542,7 @@ class McpGatewayTest {
     })
     void reportsToolCallOutcome(int httpStatus, String reply, String outcome) throws Exception {
         Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "get_guide"))
-            .queryParam("status", String.valueOf(httpStatus)).queryParam("reply", reply), httpStatus);
+            .with(coreReplies(httpStatus, reply)), httpStatus);
         report.assertFields("tools/call", "get_guide", USER_ID, outcome, httpStatus);
     }
 
@@ -558,7 +591,7 @@ class McpGatewayTest {
     private void assertUncountedReply(String reply, String outcome) throws Exception {
         customReply = reply.replace('\'', '"').getBytes(StandardCharsets.UTF_8);
         Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "info"))
-            .queryParam("status", "200").queryParam("reply", "custom"), 200);
+            .with(coreReplies(200, "custom")), 200);
         report.assertFields("tools/call", "info", USER_ID, outcome, 200);
         assertThat(report.response.getContentAsByteArray()).isEqualTo(customReply);
         assertThat(report.response.getContentType()).isEqualTo(JSON);
@@ -642,10 +675,14 @@ class McpGatewayTest {
 
     @Test
     void reportsUnexpectedExceptionOnce() throws Exception {
-        report(request(token(AuthoritiesConstants.API), toolCall("1", "info")).with(request -> {
-            request.setQueryString("not|a|uri");
-            return request;
-        }), 500).assertFields("tools/call", "info", USER_ID, "internal_error", 500);
+        String coreUrl = properties.getApiProxyUrl();
+        try {
+            properties.setApiProxyUrl("http://not a valid url");
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 500)
+                .assertFields("tools/call", "info", USER_ID, "internal_error", 500);
+        } finally {
+            properties.setApiProxyUrl(coreUrl);
+        }
     }
 
     @Test
@@ -722,7 +759,7 @@ class McpGatewayTest {
     }
 
     private MockHttpServletRequestBuilder success(UUID token, String body) {
-        return request(token, body).queryParam("status", "200").queryParam("reply", "success");
+        return request(token, body).with(coreReplies(200, "success"));
     }
 
     private Report report(MockHttpServletRequestBuilder request, int expectedStatus) throws Exception {
@@ -819,7 +856,25 @@ class McpGatewayTest {
         return post(PATH).header("Authorization", "Bearer " + token).contentType(MediaType.APPLICATION_JSON).content(body);
     }
 
+    private static RequestPostProcessor coreReplies(int status, String reply) {
+        return request -> {
+            NEXT_REPLY.set(new CoreReply(status, reply));
+            return request;
+        };
+    }
+
+    private static class CoreReply {
+        private final int status;
+        private final String reply;
+
+        CoreReply(int status, String reply) {
+            this.status = status;
+            this.reply = reply;
+        }
+    }
+
     private static class CoreRequest {
+        private final String uri;
         private final byte[] body;
         private final String contentType;
         private final String accept;
@@ -830,6 +885,7 @@ class McpGatewayTest {
         private final List<String> gatewayTokens;
 
         CoreRequest(HttpExchange exchange) throws IOException {
+            uri = exchange.getRequestURI().toString();
             body = StreamUtils.copyToByteArray(exchange.getRequestBody());
             contentType = exchange.getRequestHeaders().getFirst("Content-Type");
             accept = exchange.getRequestHeaders().getFirst("Accept");
@@ -852,8 +908,8 @@ class McpGatewayTest {
             core.createContext("/", exchange -> {
                 try {
                     CORE_REQUESTS.add(new CoreRequest(exchange));
-                    String query = exchange.getRequestURI().getQuery();
-                    if (query == null) {
+                    CoreReply next = NEXT_REPLY.getAndSet(null);
+                    if (next == null) {
                         exchange.sendResponseHeaders(202, -1);
                     } else {
                         exchange.getResponseHeaders().set("Content-Type", JSON);
@@ -865,9 +921,8 @@ class McpGatewayTest {
                         exchange.getResponseHeaders().set("Connection", connection);
                         exchange.getResponseHeaders().set("X-Upstream-Hop", "private");
                         exchange.getResponseHeaders().set("Set-Cookie", "private=1");
-                        String[] params = query.split("&");
-                        byte[] reply = coreReply(params.length > 1 ? params[1].substring("reply=".length()) : "rpc-error");
-                        exchange.sendResponseHeaders(Integer.parseInt(params[0].substring("status=".length())), reply.length);
+                        byte[] reply = coreReply(next.reply);
+                        exchange.sendResponseHeaders(next.status, reply.length);
                         exchange.getResponseBody().write(reply);
                     }
                 } finally {

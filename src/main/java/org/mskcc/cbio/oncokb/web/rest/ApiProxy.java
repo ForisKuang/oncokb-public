@@ -52,7 +52,7 @@ import java.util.stream.Collectors;
 @RestController
 @RequestMapping("/api")
 public class ApiProxy {
-    private static final String MCP_PATH = "/api/v1/mcp";
+    private static final String MCP_PATH = ApiProxyService.MCP_PATH;
     private static final JsonFactory MCP_JSON = new JsonFactory();
     private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null, null);
 

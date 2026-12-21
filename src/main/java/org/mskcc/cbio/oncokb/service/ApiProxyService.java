@@ -30,6 +30,7 @@ import java.util.List;
 public class ApiProxyService {
     private final Logger log = LoggerFactory.getLogger(ApiProxyService.class);
 
+    public static final String MCP_PATH = "/api/v1/mcp";
     private static final String MCP_GATEWAY_TOKEN_HEADER = "X-OncoKB-Gateway-Token";
 
     private static final String[] MCP_REQUEST_HEADERS = {
@@ -92,7 +93,8 @@ public class ApiProxyService {
             log.error("MCP proxy is unavailable because application.mcp-gateway-secret is missing or blank");
             throw new MissingMcpGatewaySecretException();
         }
-        return mcpClient.execute(prepareURI(request), HttpMethod.POST, upstream -> {
+        // The address uses nothing from the request. MCP has no query parameters, so the caller's query is dropped.
+        return mcpClient.execute(prepareURI(MCP_PATH), HttpMethod.POST, upstream -> {
             for (String header : MCP_REQUEST_HEADERS) {
                 Collections.list(request.getHeaders(header)).forEach(value -> upstream.getHeaders().add(header, value));
             }
