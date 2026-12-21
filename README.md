@@ -182,15 +182,17 @@ The span tags need no extra Datadog agent setting. The injected Java agent regis
 **Nothing in this repository creates the Datadog objects below. Someone must create them in Datadog.**
 
 1. Create a log pipeline with the filter `service:oncokb-public "event=mcp_request"`.
-2. Add a Grok parser on `message` with this rule. It handles the colour codes in the console output. It also checks the
-   logger name, because another logger prints the caller's `User-Agent`, which could contain a fake event.
+2. Add a Grok parser on `message` with this rule. It matches the `LOGGING_PATTERN_CONSOLE` format set in the beta and
+   production deployments, so update the rule if that format changes. That format prints the Java class, not the logger
+   name. The rule checks the class because another class prints the caller's `User-Agent`, which could contain a fake
+   event.
 
    ```
-   mcp_request [^:]*:[^:]*:[^:]*oncokb\.mcp\.request[^:]*:\S* event=%{regex("mcp_request"):evt.name}( method=%{notSpace:mcp.method})?( tool=%{notSpace:mcp.tool.name})?( user_id=%{regex("[0-9]+"):usr.id})? outcome=%{word:mcp.outcome} http_status=%{integer:http.status_code} duration_ms=%{integer:mcp.duration_ms}
+   mcp_request \S+ \S+ INFO\s+\[[^\]]*\]\s+org\.mskcc\.cbio\.oncokb\.web\.rest\.McpRequestTelemetry:\d+ - (%{regex("[0-9]+"):dd.trace_id} %{regex("[0-9]+"):dd.span_id})?\s*- event=%{regex("mcp_request"):evt.name}( method=%{notSpace:mcp.method})?( tool=%{notSpace:mcp.tool.name})?( user_id=%{regex("[0-9]+"):usr.id})? outcome=%{word:mcp.outcome} http_status=%{integer:http.status_code} duration_ms=%{integer:mcp.duration_ms}
    ```
 
    The user ID is kept as a string so that it can be used as a group-by facet. Test the rule on a real log line from beta
-   before you save it.
+   before you save it. Then add a Trace ID remapper on `dd.trace_id`, so that each log links to its trace.
 3. Create facets for `@usr.id`, `@mcp.method`, `@mcp.tool.name` and `@mcp.outcome`.
 4. Create two log-based metrics with the filter `service:oncokb-public @evt.name:mcp_request`:
 
@@ -217,8 +219,8 @@ The examples use prod. For beta, use `env:eks-beta-oncokb`.
 | Traces for a user and tool | APM, all spans | `service:oncokb-public env:eks-prod-oncokb @usr.id:42 @mcp.tool.name:get_guide` |
 
 In APM, search all spans, not only service entry spans: the tags are on the span that is active in the controller, which
-can be a child of the request span. The log line has no trace ID, so match a trace by its tags and time. A call seen in
-the log may have no trace because of sampling.
+can be a child of the request span. The deployed log format includes the trace ID, so a parsed log links to its trace. A
+call seen in the log may have no trace because of sampling.
 
 Log-based metrics count every ingested log, even if an exclusion filter drops it from the index. Log analytics only sees
 indexed logs, so keep these lines indexed if you need the per-user queries.
