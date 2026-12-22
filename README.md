@@ -126,10 +126,113 @@ Use a Kubernetes Secret to supply the same value of at least 32 characters to
 the gateway's `application.mcp-gateway-secret` property (via
 `APPLICATION_MCPGATEWAYSECRET`) and the core's `mcp.gateway_secret` setting.
 The gateway authenticates upstream MCP requests with `X-OncoKB-Gateway-Token`.
+It always calls `/api/v1/mcp` under `application.api-proxy-url` and does not
+forward the caller's query string.
 A missing or blank gateway secret returns HTTP 503 for MCP requests. Core
 enforcement is delivered separately in the OncoKB core repository.
 Usage for eligible successful MCP tool calls is always recorded when the gateway
 is enabled, regardless of `token-usage-check`.
+
+### MCP observability in Datadog
+
+The gateway reports each `POST /api/v1/mcp` that reaches the MCP proxy in two ways:
+
+- one INFO log line on the `oncokb.mcp.request` logger. Use it for request rates, because logs are not sampled.
+- tags on the active APM span. Use them to find example traces. Traces are sampled, so do not count them.
+
+Example log message:
+
+```
+event=mcp_request method=tools/call tool=get_guide user_id=42 outcome=success http_status=200 duration_ms=87
+```
+
+| Log field | Log attribute after parsing | Span tag | Value |
+|---|---|---|---|
+| `event` | `evt.name` | `traffic.protocol` = `mcp` | Always `mcp_request` in the log |
+| `method` | `mcp.method` | `mcp.method` | Known MCP method, or `other`. Left out if the request was not readable JSON-RPC or was too large |
+| `tool` | `mcp.tool.name` | `mcp.tool.name` | Known OncoKB tool, or `other`. Left out if the request was not a tool call |
+| `user_id` | `usr.id` | `usr.id` | Numeric OncoKB user ID. Left out if unknown, for example with HTTP Basic authentication |
+| `outcome` | `mcp.outcome` | `mcp.outcome` | See below |
+| `http_status` | `http.status_code` | set by the Datadog agent | Status returned by the proxy |
+| `duration_ms` | `mcp.duration_ms` | span duration | Time spent in the proxy, including the core |
+
+| Outcome | Meaning |
+|---|---|
+| `success` | The core returned a result, or acknowledged a message with an empty body |
+| `tool_error` | The tool ran and returned `isError: true` |
+| `rpc_error` | The core returned a JSON-RPC error with a 2xx or 4xx status |
+| `upstream_error` | The core was unreachable (502), returned another error status, or sent an unusable reply |
+| `timeout` | The core did not reply in time (504) |
+| `too_large` | The request body was over the limit (413) |
+| `not_configured` | The gateway secret is missing (503) |
+| `internal_error` | The gateway failed unexpectedly (500) |
+
+Never add logins, emails, names, tokens, IP addresses, request IDs, arguments, query strings, bodies or raw method and
+tool names to the log line or the tags. When the core adds a tool, add it to `KNOWN_TOOLS` in `McpRequestTelemetry`;
+until then it is reported as `other`.
+
+Requests rejected before the proxy (401, 403 and 429) are not in this log. Look for them in the Traefik access logs or
+in APM by HTTP status.
+
+The span tags need no extra Datadog agent setting. The injected Java agent registers itself with the OpenTracing
+`GlobalTracer`. This integration is on by default; `DD_INTEGRATION_OPENTRACING_ENABLED=false` would turn it off.
+
+#### Set up Datadog
+
+**Nothing in this repository creates the Datadog objects below. Someone must create them in Datadog.**
+
+1. Create a log pipeline with the filter `service:oncokb-public "event=mcp_request"`.
+2. Add a Grok parser on `message` with this rule. It matches the `LOGGING_PATTERN_CONSOLE` format set in the beta and
+   production deployments, so update the rule if that format changes. That format prints the Java class, not the logger
+   name. The rule checks the class because another class prints the caller's `User-Agent`, which could contain a fake
+   event.
+
+   ```
+   mcp_request \S+ \S+ INFO\s+\[[^\]]*\]\s+org\.mskcc\.cbio\.oncokb\.web\.rest\.McpRequestTelemetry:\d+ - (%{regex("[0-9]+"):dd.trace_id} %{regex("[0-9]+"):dd.span_id})?\s*- event=%{regex("mcp_request"):evt.name}( method=%{notSpace:mcp.method})?( tool=%{notSpace:mcp.tool.name})?( user_id=%{regex("[0-9]+"):usr.id})? outcome=%{word:mcp.outcome} http_status=%{integer:http.status_code} duration_ms=%{integer:mcp.duration_ms}
+   ```
+
+   The user ID is kept as a string so that it can be used as a group-by facet. Test the rule on a real log line from beta
+   before you save it. Then add a Trace ID remapper on `dd.trace_id`, so that each log links to its trace.
+3. Create facets for `@usr.id`, `@mcp.method`, `@mcp.tool.name` and `@mcp.outcome`.
+4. Create two log-based metrics with the filter `service:oncokb-public @evt.name:mcp_request`:
+
+   | Metric | Type | Value | Group by |
+   |---|---|---|---|
+   | `oncokb_mcp.gateway.calls` | count | number of logs | `env`, `@mcp.tool.name`, `@mcp.method`, `@mcp.outcome` |
+   | `oncokb_mcp.gateway.duration_ms` | distribution, with percentiles | `@mcp.duration_ms` | same as above |
+
+   The metric tags have the same names without the `@`, for example `mcp.tool.name`.
+
+   Do not add the user ID to a metric. Each user would create new custom metric series.
+
+#### Example queries
+
+The examples use prod. For beta, use `env:eks-beta-oncokb`.
+
+| Question | Where | Query |
+|---|---|---|
+| QPS | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb}.as_rate()` |
+| QPS by tool | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb,mcp.method:tools/call} by {mcp.tool.name}.as_rate()` |
+| Calls by outcome | Metrics | `sum:oncokb_mcp.gateway.calls{env:eks-prod-oncokb} by {mcp.outcome}.as_count()` |
+| p95 latency by tool | Metrics | `p95:oncokb_mcp.gateway.duration_ms{env:eks-prod-oncokb,mcp.method:tools/call} by {mcp.tool.name}` |
+| Unique users | Log analytics | Search `service:oncokb-public env:eks-prod-oncokb @evt.name:mcp_request`, show the unique count of `@usr.id` |
+| Top users | Log analytics | Same search, show the count of logs grouped by `@usr.id`, as a top list |
+| QPS by user | Log analytics | Same search and grouping, as a time series with a 1 minute interval; divide the count by 60 |
+| Traces for a user and tool | APM, all spans | `service:oncokb-public env:eks-prod-oncokb @usr.id:42 @mcp.tool.name:get_guide` |
+
+In APM, search all spans, not only service entry spans: the tags are on the span that is active in the controller, which
+can be a child of the request span. The deployed log format includes the trace ID, so a parsed log links to its trace. A
+call seen in the log may have no trace because of sampling.
+
+Log-based metrics count every ingested log, even if an exclusion filter drops it from the index. Log analytics only sees
+indexed logs, so keep these lines indexed if you need the per-user queries.
+
+#### Find the account for a user ID
+
+An OncoKB admin can open `/admin/usage-analysis/users/<user id>`. It shows the name, email and company, and links to the
+account page, which also shows the user ID. The page has no name or email if the user has no recorded usage, for example
+if all their calls failed. In that case, find the `id` in the response of `GET /api/users` (admins only). The search on
+the user details page does not search by ID.
 
 ### Usage metrics schema
 

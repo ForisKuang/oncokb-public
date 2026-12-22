@@ -76,6 +76,18 @@ public final class SecurityUtils {
     }
 
     /**
+     * Get the database id of the current user.
+     *
+     * @return the id, or empty if the request was not authenticated with an API token.
+     */
+    public static Optional<Long> getCurrentUserId() {
+        SecurityContext securityContext = SecurityContextHolder.getContext();
+        return Optional.ofNullable(securityContext.getAuthentication())
+            .filter(authentication -> authentication.getDetails() instanceof Long)
+            .map(authentication -> (Long) authentication.getDetails());
+    }
+
+    /**
      * Check if a user is authenticated.
      *
      * @return true if the user is authenticated, false otherwise.

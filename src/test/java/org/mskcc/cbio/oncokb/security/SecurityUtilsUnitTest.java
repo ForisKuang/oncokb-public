@@ -51,6 +51,23 @@ public class SecurityUtilsUnitTest {
     }
 
     @Test
+    public void testGetCurrentUserId() {
+        SecurityContext securityContext = SecurityContextHolder.createEmptyContext();
+        SecurityContextHolder.setContext(securityContext);
+        assertThat(SecurityUtils.getCurrentUserId()).isEmpty();
+
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken("admin", "admin");
+        securityContext.setAuthentication(authentication);
+        assertThat(SecurityUtils.getCurrentUserId()).isEmpty();
+
+        authentication.setDetails("not an id");
+        assertThat(SecurityUtils.getCurrentUserId()).isEmpty();
+
+        authentication.setDetails(42L);
+        assertThat(SecurityUtils.getCurrentUserId()).contains(42L);
+    }
+
+    @Test
     public void testIsAuthenticated() {
         SecurityContext securityContext = SecurityContextHolder.createEmptyContext();
         securityContext.setAuthentication(new UsernamePasswordAuthenticationToken("admin", "admin"));

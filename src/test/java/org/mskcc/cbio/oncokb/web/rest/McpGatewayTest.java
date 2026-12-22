@@ -1,12 +1,23 @@
 package org.mskcc.cbio.oncokb.web.rest;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.Appender;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.jhipster.config.JHipsterProperties;
+import io.opentracing.Scope;
+import io.opentracing.Span;
+import io.opentracing.mock.MockSpan;
+import io.opentracing.mock.MockTracer;
+import io.opentracing.util.GlobalTracer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mskcc.cbio.oncokb.config.RateLimitConfiguration;
 import org.mskcc.cbio.oncokb.config.TokenSecurityConfiguration;
@@ -21,12 +32,14 @@ import org.mskcc.cbio.oncokb.service.RateLimitService;
 import org.mskcc.cbio.oncokb.service.TokenStatsAsyncService;
 import org.mskcc.cbio.oncokb.service.UserService;
 import org.mskcc.cbio.oncokb.web.rest.errors.ExceptionTranslator;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.context.TestPropertySource;
@@ -35,6 +48,7 @@ import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.test.context.web.WebAppConfiguration;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.util.StreamUtils;
 import org.springframework.web.context.WebApplicationContext;
@@ -46,24 +60,30 @@ import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletRequestWrapper;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -94,7 +114,14 @@ class McpGatewayTest {
     private static final byte[] TOOL_ERROR = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"isError\":true}}"
         .getBytes(StandardCharsets.UTF_8);
     private static final BlockingQueue<CoreRequest> CORE_REQUESTS = new LinkedBlockingQueue<>();
+    private static final MockTracer MOCK_TRACER = new MockTracer();
+    private static final long USER_ID = 4217L;
+    private static final Logger TELEMETRY_LOG = (Logger) LoggerFactory.getLogger(McpRequestTelemetry.LOGGER_NAME);
     private static HttpServer core;
+    /** The test core's next reply. It is used once; without one the core sends an empty 202. */
+    private static final AtomicReference<CoreReply> NEXT_REPLY = new AtomicReference<>();
+    /** Sent by the test core for the "custom" reply. */
+    private static volatile byte[] customReply;
 
     @Autowired
     private WebApplicationContext context;
@@ -124,7 +151,11 @@ class McpGatewayTest {
 
     @BeforeEach
     void setup() {
+        GlobalTracer.registerIfAbsent(MOCK_TRACER);
+        MOCK_TRACER.reset();
+        TELEMETRY_LOG.setLevel(Level.INFO);
         CORE_REQUESTS.clear();
+        NEXT_REPLY.set(null);
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity())
             .addFilters((request, response, chain) -> {
                 HttpServletRequest httpRequest = (HttpServletRequest) request;
@@ -161,7 +192,7 @@ class McpGatewayTest {
     @ParameterizedTest
     @ValueSource(strings = {AuthoritiesConstants.PUBLIC_WEBSITE, AuthoritiesConstants.USER, AuthoritiesConstants.ADMIN})
     void rejectsOtherBearerTokens(String role) throws Exception {
-        mvc.perform(request(token(role), toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(role), toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
@@ -178,13 +209,13 @@ class McpGatewayTest {
     @Test
     void rejectsServiceAccountForMcpButPermitsAnnotation() throws Exception {
         UUID token = token(AuthoritiesConstants.ROLE_SERVICE_ACCOUNT);
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
 
         mvc.perform(get("/api/v1/annotate/mutations/byProteinChange")
-                .header("Authorization", "Bearer " + token).queryParam("status", "200"))
+                .header("Authorization", "Bearer " + token).with(coreReplies(200, "rpc-error")))
             .andExpect(status().isOk());
         assertThat(CORE_REQUESTS).hasSize(1);
     }
@@ -192,7 +223,7 @@ class McpGatewayTest {
     @Test
     void rejectsServiceAccountWithApiAuthority() throws Exception {
         UUID token = token(AuthoritiesConstants.ROLE_SERVICE_ACCOUNT, AuthoritiesConstants.API);
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isForbidden());
         assertThat(CORE_REQUESTS).isEmpty();
         verifyNoInteractions(tokenStats);
@@ -220,7 +251,7 @@ class McpGatewayTest {
         UUID token = token(AuthoritiesConstants.API);
         byte[] body = (" { \"jsonrpc\":\"2.0\", \"method\":\"ping\", \"params\":{\"sample\":\"β\"} }\n")
             .getBytes(StandardCharsets.UTF_8);
-        mvc.perform(post(PATH).queryParam("status", String.valueOf(upstreamStatus))
+        mvc.perform(post(PATH).with(coreReplies(upstreamStatus, "rpc-error"))
                 .header("Authorization", "Bearer " + token).contentType(JSON)
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", "2025-03-26")
@@ -253,7 +284,7 @@ class McpGatewayTest {
             properties.setMcpGatewaySecret(blank ? "  " : null);
             mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
                     .header(GATEWAY_TOKEN_HEADER, "client-supplied-value")
-                    .queryParam("status", "200").queryParam("reply", "success"))
+                    .with(coreReplies(200, "success")))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.jsonrpc").value("2.0"))
@@ -266,9 +297,35 @@ class McpGatewayTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"status=500&reply=x", "", "a=%2F..%2Fother", "@example.org/", "not|a|uri", "a#b"})
+    void neverForwardsQueryString(String query) throws Exception {
+        for (String contextPath : new String[] {"", "/ctx"}) {
+            mvc.perform(post(contextPath + PATH).contextPath(contextPath)
+                    .header("Authorization", "Bearer " + token(AuthoritiesConstants.API))
+                    .contentType(MediaType.APPLICATION_JSON).content(toolCall("1", "info"))
+                    .with(coreReplies(200, "success")).with(request -> {
+                        request.setQueryString(query);
+                        return request;
+                    }))
+                .andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
+            assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).uri).isEqualTo("/api/v1/mcp");
+        }
+        assertThat(CORE_REQUESTS).isEmpty();
+    }
+
+    @Test
+    void stillForwardsRestQueryString() throws Exception {
+        mvc.perform(get("/api/v1/annotate/mutations/byProteinChange").queryParam("hugoSymbol", "BRAF")
+                .header("Authorization", "Bearer " + token(AuthoritiesConstants.API)).with(coreReplies(200, "success")))
+            .andExpect(status().isOk());
+        assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).uri)
+            .isEqualTo("/api/v1/annotate/mutations/byProteinChange?hugoSymbol=BRAF");
+    }
+
     @Test
     void dropsAllowListedHeadersNominatedByConnection() throws Exception {
-        mvc.perform(request(token(AuthoritiesConstants.API), "{}").queryParam("status", "200")
+        mvc.perform(request(token(AuthoritiesConstants.API), "{}").with(coreReplies(200, "rpc-error"))
                 .header("Mcp-Session-Id", "hop-by-hop"))
             .andExpect(status().isOk())
             .andExpect(header().doesNotExist("Mcp-Session-Id"))
@@ -364,8 +421,10 @@ class McpGatewayTest {
         mvc.perform(request(token, "")).andExpect(status().isAccepted())
             .andExpect(header().string("x-ratelimit-remaining", "1"));
         mvc.perform(request(token, "")).andExpect(status().isAccepted());
-        mvc.perform(request(token, toolCall("1", "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall("1", "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isTooManyRequests()).andExpect(header().exists("x-ratelimit-reset"));
+        // The rejected request never reached the core, so its reply is still waiting.
+        assertThat(NEXT_REPLY.getAndSet(null)).isNotNull();
         verifyNoInteractions(tokenStats);
         mvc.perform(request(token(AuthoritiesConstants.API), "")).andExpect(status().isAccepted());
         assertThat(CORE_REQUESTS).hasSize(3);
@@ -380,7 +439,7 @@ class McpGatewayTest {
             ReflectionTestUtils.invokeMethod(apiProxy, "initTokenUsageCheckWhitelist");
             UUID token = token(AuthoritiesConstants.API);
             for (String tool : new String[] {"annotate_mutation", "get_levels"}) {
-                mvc.perform(request(token, toolCall("1", tool)).queryParam("status", "200").queryParam("reply", "success"))
+                mvc.perform(request(token, toolCall("1", tool)).with(coreReplies(200, "success")))
                     .andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
                 verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#" + tool), eq(1), any());
             }
@@ -395,7 +454,7 @@ class McpGatewayTest {
     @ValueSource(strings = {"1.25", "null", "\"call-id\"", "false", "{\"client\":1}"})
     void countsToolsCallWithAnyPresentId(String id) throws Exception {
         UUID token = token(AuthoritiesConstants.API);
-        mvc.perform(request(token, toolCall(id, "get_levels")).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token, toolCall(id, "get_levels")).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#get_levels"), eq(1), any());
     }
@@ -404,7 +463,7 @@ class McpGatewayTest {
     @ValueSource(ints = {400, 500})
     void skipsUsageOnHttpErrorsEvenWithSuccessfulRpcBody(int upstreamStatus) throws Exception {
         mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
-                .queryParam("status", String.valueOf(upstreamStatus)).queryParam("reply", "success"))
+                .with(coreReplies(upstreamStatus, "success")))
             .andExpect(status().is(upstreamStatus)).andExpect(content().bytes(SUCCESS));
         verifyNoInteractions(tokenStats);
     }
@@ -413,7 +472,7 @@ class McpGatewayTest {
     @ValueSource(strings = {"rpc-error", "tool-error", "malformed"})
     void skipsUsageOnUnsuccessfulRpcRepliesWithHttp200(String reply) throws Exception {
         mvc.perform(request(token(AuthoritiesConstants.API), toolCall("1", "get_levels"))
-                .queryParam("status", "200").queryParam("reply", reply))
+                .with(coreReplies(200, reply)))
             .andExpect(status().isOk()).andExpect(content().bytes(coreReply(reply)));
         verifyNoInteractions(tokenStats);
     }
@@ -434,7 +493,7 @@ class McpGatewayTest {
         for (String name : new String[] {tool, tool + "a"}) {
             mvc.perform(post(pathWithContext).contextPath("/ctx").header("Authorization", "Bearer " + token)
                     .contentType(MediaType.APPLICATION_JSON).content(toolCall("1", name))
-                    .queryParam("status", "200").queryParam("reply", "success"))
+                    .with(coreReplies(200, "success")))
                 .andExpect(status().isOk());
         }
         verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq(prefix + tool), eq(1), any());
@@ -454,7 +513,7 @@ class McpGatewayTest {
         "{malformed", " ", "", "null"
     })
     void excludesNonToolMessagesAndForwardsMalformedBodies(String body) throws Exception {
-        mvc.perform(request(token(AuthoritiesConstants.API), body).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(AuthoritiesConstants.API), body).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verifyNoInteractions(tokenStats);
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
@@ -464,10 +523,304 @@ class McpGatewayTest {
     void forwardsDeeplyNestedMalformedBodyWithoutRecordingUsage() throws Exception {
         String nested = String.join("", Collections.nCopies(20000, "["));
         String body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"arguments\":" + nested;
-        mvc.perform(request(token(AuthoritiesConstants.API), body).queryParam("status", "200").queryParam("reply", "success"))
+        mvc.perform(request(token(AuthoritiesConstants.API), body).with(coreReplies(200, "success")))
             .andExpect(status().isOk());
         verifyNoInteractions(tokenStats);
         assertThat(CORE_REQUESTS.poll(1, TimeUnit.SECONDS).body).isEqualTo(body.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "200, success, success",
+        "200, tool-error, tool_error",
+        "200, rpc-error, rpc_error",
+        "400, rpc-error, rpc_error",
+        "200, malformed, upstream_error",
+        "400, malformed, upstream_error",
+        "500, rpc-error, upstream_error",
+        "500, success, upstream_error"
+    })
+    void reportsToolCallOutcome(int httpStatus, String reply, String outcome) throws Exception {
+        Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "get_guide"))
+            .with(coreReplies(httpStatus, reply)), httpStatus);
+        report.assertFields("tools/call", "get_guide", USER_ID, outcome, httpStatus);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        // error is not an object
+        "{'jsonrpc':'2.0','id':1,'error':null}",
+        "{'jsonrpc':'2.0','id':1,'error':'failed'}",
+        // missing or wrong version
+        "{'error':null}",
+        "{'id':1,'error':{'code':-32602}}",
+        "{'jsonrpc':'1.0','id':1,'error':{'code':-32602}}",
+        "{'result':{'isError':true}}",
+        "{'jsonrpc':'1.0','id':1,'result':{'isError':true}}",
+        // truncated
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}",
+        // trailing content
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}} {}",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602}} x",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}} {}",
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':true}} x",
+        // both result and error
+        "{'jsonrpc':'2.0','id':1,'result':{'isError':false},'error':{'code':-32602}}",
+        "{'jsonrpc':'2.0','id':1,'error':{'code':-32602},'result':{'isError':true}}",
+        "{'jsonrpc':'2.0','id':1,'result':{'content':[]},'error':null}"
+    })
+    void reportsInvalidErrorRepliesAsUpstreamError(String reply) throws Exception {
+        assertUncountedReply(reply, "upstream_error");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "rpc_error  | {'jsonrpc':'2.0','id':1,'error':{'code':-32602,'message':'no','data':{'result':{'isError':true}}}}",
+        "rpc_error  | {'error':{'data':[{'jsonrpc':'1.0'}],'code':-32602},'id':1,'jsonrpc':'2.0'}",
+        "tool_error | {'jsonrpc':'2.0','id':1,'result':{'isError':true,'content':[{'a':{'isError':false}}],'x':{'error':{}}}}",
+        "tool_error | {'jsonrpc':'2.0','id':1,'result':{'content':[{'a':{'isError':false}}],'x':{'error':{}},'isError':true}}",
+        "tool_error | {'result':{'isError':true,'x':{'jsonrpc':'1.0','y':[{}]}},'id':1,'jsonrpc':'2.0'}"
+    })
+    void reportsValidErrorReplies(String outcome, String reply) throws Exception {
+        assertUncountedReply(reply, outcome);
+    }
+
+    private void assertUncountedReply(String reply, String outcome) throws Exception {
+        customReply = reply.replace('\'', '"').getBytes(StandardCharsets.UTF_8);
+        Report report = report(request(token(AuthoritiesConstants.API), toolCall("1", "info"))
+            .with(coreReplies(200, "custom")), 200);
+        report.assertFields("tools/call", "info", USER_ID, outcome, 200);
+        assertThat(report.response.getContentAsByteArray()).isEqualTo(customReply);
+        assertThat(report.response.getContentType()).isEqualTo(JSON);
+        assertThat(report.response.getHeader("Mcp-Session-Id")).isEqualTo("from-core");
+        verifyNoInteractions(tokenStats);
+    }
+
+    @Test
+    void reportsEmptyReplies() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        report(request(token, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), 202)
+            .assertFields("notifications/initialized", null, USER_ID, "success", 202);
+        report(request(token, toolCall("1", "info")), 202)
+            .assertFields("tools/call", "info", USER_ID, "upstream_error", 202);
+    }
+
+    @Test
+    void reportsMethodsWithoutTool() throws Exception {
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"), 200)
+            .assertFields("initialize", null, USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"vendor/custom\"}"), 200)
+            .assertFields("other", null, USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{malformed"), 200)
+            .assertFields(null, null, USER_ID, "success", 200);
+    }
+
+    @Test
+    void reportsUnknownToolAsOtherWithoutChangingUsage() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        report(success(token, toolCall("1", "unlisted_secret_tool")), 200)
+            .assertFields("tools/call", "other", USER_ID, "success", 200);
+        verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#unlisted_secret_tool"), eq(1), any());
+    }
+
+    @Test
+    void omitsUserIdWhenAuthenticationHasNone() throws Exception {
+        UUID token = token(AuthoritiesConstants.API);
+        ((UsernamePasswordAuthenticationToken) tokenProvider.getAuthentication(token)).setDetails(null);
+        report(success(token, toolCall("1", "info")), 200).assertFields("tools/call", "info", null, "success", 200);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reportsTooLarge(boolean chunked) throws Exception {
+        MockHttpServletRequestBuilder oversized = request(token(AuthoritiesConstants.API), "").content(new byte[MAX_REQUEST_BYTES + 1]);
+        if (chunked) {
+            oversized.header("Transfer-Encoding", "chunked");
+        }
+        report(oversized, 413).assertFields(null, null, USER_ID, "too_large", 413);
+    }
+
+    @Test
+    void reportsMissingGatewaySecret() throws Exception {
+        try {
+            properties.setMcpGatewaySecret(null);
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 503)
+                .assertFields("tools/call", "info", USER_ID, "not_configured", 503);
+        } finally {
+            properties.setMcpGatewaySecret(TEST_GATEWAY_SECRET);
+        }
+    }
+
+    @Test
+    void reportsConnectionFailureAndTimeout() throws Exception {
+        String coreUrl = properties.getApiProxyUrl();
+        // The listening socket accepts connections and never replies. Once closed, it refuses them.
+        ServerSocket silentCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        try {
+            properties.setApiProxyUrl("http://127.0.0.1:" + silentCore.getLocalPort());
+            Report timeout = report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 504);
+            timeout.assertFields("tools/call", "info", USER_ID, "timeout", 504);
+            assertThat(timeout.durationMs()).isBetween(500L, 30_000L);
+            silentCore.close();
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 502)
+                .assertFields("tools/call", "info", USER_ID, "upstream_error", 502);
+        } finally {
+            silentCore.close();
+            properties.setApiProxyUrl(coreUrl);
+        }
+    }
+
+    @Test
+    void reportsUnexpectedExceptionOnce() throws Exception {
+        String coreUrl = properties.getApiProxyUrl();
+        try {
+            properties.setApiProxyUrl("http://not a valid url");
+            report(request(token(AuthoritiesConstants.API), toolCall("1", "info")), 500)
+                .assertFields("tools/call", "info", USER_ID, "internal_error", 500);
+        } finally {
+            properties.setApiProxyUrl(coreUrl);
+        }
+    }
+
+    @Test
+    void doesNotReportRequestsRejectedBeforeTheProxy() throws Exception {
+        report(post(PATH), 401).assertEmpty();
+        report(request(token(AuthoritiesConstants.USER), toolCall("1", "info")), 403).assertEmpty();
+        UUID token = token(AuthoritiesConstants.API);
+        report(get(PATH).header("Authorization", "Bearer " + token), 405).assertEmpty();
+        report(request(token, "{}"), 202);
+        report(request(token, "{}"), 429).assertEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "info\\nevent=mcp_request method=tools/call tool=info user_id=1 outcome=success http_status=200 duration_ms=1",
+        "info\\r\\nevent=mcp_request", "info\\u0000", "info\\u001b[31m", "info\\u2028x", "info user_id=1", " info", "INFO", "{}"
+    })
+    void neverReportsCallerSuppliedNames(String name) throws Exception {
+        report(success(token(AuthoritiesConstants.API), toolCall("1", name)), 200)
+            .assertFields("tools/call", "other", USER_ID, "success", 200);
+        report(success(token(AuthoritiesConstants.API), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + name + "\"}"), 200)
+            .assertFields("other", null, USER_ID, "success", 200);
+    }
+
+    @Test
+    void neverReportsPrivateRequestData() throws Exception {
+        UUID token = UUID.randomUUID();
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
+            "private.login@example.org", token, Collections.singletonList(new SimpleGrantedAuthority(AuthoritiesConstants.API)));
+        authentication.setDetails(USER_ID);
+        when(tokenProvider.validateToken(token)).thenReturn(true);
+        when(tokenProvider.getAuthentication(token)).thenReturn(authentication);
+        String body = "{\"jsonrpc\":\"2.0\",\"id\":\"private-rpc-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"info\","
+            + "\"arguments\":{\"hugoSymbol\":\"PRIVATE_GENE\"},\"_meta\":{\"name\":\"private-meta\"}}}";
+
+        Report report = report(success(token, body).queryParam("q", "private-query")
+            .header("X-Forwarded-For", "203.0.113.7").header("X-Request-ID", "private-request-id")
+            .header("User-Agent", "private-agent").header("Mcp-Session-Id", "private-session")
+            .with(request -> {
+                request.setRemoteAddr("198.51.100.9");
+                return request;
+            }), 200);
+
+        // assertFields compares every tag and the whole line, so nothing else can be present.
+        report.assertFields("tools/call", "info", USER_ID, "success", 200);
+        assertThat(report.lines.get(0).getMDCPropertyMap()).isEmpty();
+        assertThat(report.lines.get(0).getThrowableProxy()).isNull();
+        assertThat(report.lines.get(0).getFormattedMessage() + report.tags).doesNotContain("private", "PRIVATE", "example.org",
+            token.toString(), "203.0.113.7", "198.51.100.9", "arguments", "content");
+    }
+
+    @Test
+    void telemetryFailuresDoNotAffectTheResponseOrUsage() throws Exception {
+        Span brokenSpan = mock(Span.class, invocation -> {
+            throw new IllegalStateException("broken span");
+        });
+        @SuppressWarnings("unchecked")
+        Appender<ILoggingEvent> brokenAppender = mock(Appender.class, invocation -> {
+            if ("doAppend".equals(invocation.getMethod().getName())) {
+                throw new IllegalStateException("broken appender");
+            }
+            return null;
+        });
+        UUID token = token(AuthoritiesConstants.API);
+        TELEMETRY_LOG.addAppender(brokenAppender);
+        try (Scope ignored = MOCK_TRACER.activateSpan(brokenSpan)) {
+            mvc.perform(success(token, toolCall("1", "info"))).andExpect(status().isOk()).andExpect(content().bytes(SUCCESS));
+        } finally {
+            TELEMETRY_LOG.detachAppender(brokenAppender);
+        }
+        verify(brokenSpan).setTag("traffic.protocol", "mcp");
+        verify(brokenAppender).doAppend(any());
+        verify(tokenStats).saveTokenStats(eq(token), eq("127.0.0.1"), eq("POST " + PATH + "#info"), eq(1), any());
+    }
+
+    private MockHttpServletRequestBuilder success(UUID token, String body) {
+        return request(token, body).with(coreReplies(200, "success"));
+    }
+
+    private Report report(MockHttpServletRequestBuilder request, int expectedStatus) throws Exception {
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        TELEMETRY_LOG.addAppender(appender);
+        MockSpan span = MOCK_TRACER.buildSpan("request").start();
+        try (Scope ignored = MOCK_TRACER.activateSpan(span)) {
+            MockHttpServletResponse response = mvc.perform(request).andExpect(status().is(expectedStatus)).andReturn().getResponse();
+            return new Report(span.tags(), appender.list, response);
+        } finally {
+            span.finish();
+            TELEMETRY_LOG.detachAppender(appender);
+        }
+    }
+
+    private static class Report {
+        private final Map<String, Object> tags;
+        private final List<ILoggingEvent> lines;
+        private final MockHttpServletResponse response;
+
+        Report(Map<String, Object> tags, List<ILoggingEvent> lines, MockHttpServletResponse response) {
+            this.tags = tags;
+            this.lines = lines;
+            this.response = response;
+        }
+
+        void assertEmpty() {
+            assertThat(tags).isEmpty();
+            assertThat(lines).isEmpty();
+        }
+
+        void assertFields(String method, String tool, Long userId, String outcome, int httpStatus) {
+            Map<String, Object> expectedTags = new HashMap<>();
+            expectedTags.put("traffic.protocol", "mcp");
+            expectedTags.put("mcp.outcome", outcome);
+            StringBuilder expectedLine = new StringBuilder("event=mcp_request");
+            if (method != null) {
+                expectedTags.put("mcp.method", method);
+                expectedLine.append(" method=").append(method);
+            }
+            if (tool != null) {
+                expectedTags.put("mcp.tool.name", tool);
+                expectedLine.append(" tool=").append(tool);
+            }
+            if (userId != null) {
+                expectedTags.put("usr.id", userId.toString());
+                expectedLine.append(" user_id=").append(userId);
+            }
+            expectedLine.append(" outcome=").append(outcome).append(" http_status=").append(httpStatus).append(" duration_ms=");
+
+            assertThat(tags).isEqualTo(expectedTags);
+            assertThat(lines).hasSize(1);
+            assertThat(lines.get(0).getLevel()).isEqualTo(Level.INFO);
+            assertThat(lines.get(0).getFormattedMessage()).matches(Pattern.quote(expectedLine.toString()) + "\\d+");
+        }
+
+        long durationMs() {
+            String line = lines.get(0).getFormattedMessage();
+            return Long.parseLong(line.substring(line.lastIndexOf('=') + 1));
+        }
     }
 
     private String toolCall(String id, String tool) {
@@ -478,6 +831,8 @@ class McpGatewayTest {
         switch (reply) {
             case "success":
                 return SUCCESS;
+            case "custom":
+                return customReply;
             case "tool-error":
                 return TOOL_ERROR;
             case "malformed":
@@ -490,8 +845,10 @@ class McpGatewayTest {
     private UUID token(String... roles) {
         UUID token = UUID.randomUUID();
         when(tokenProvider.validateToken(token)).thenReturn(true);
-        when(tokenProvider.getAuthentication(token)).thenReturn(new UsernamePasswordAuthenticationToken(
-            token.toString(), token, Arrays.stream(roles).map(SimpleGrantedAuthority::new).collect(Collectors.toList())));
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
+            token.toString(), token, Arrays.stream(roles).map(SimpleGrantedAuthority::new).collect(Collectors.toList()));
+        authentication.setDetails(USER_ID);
+        when(tokenProvider.getAuthentication(token)).thenReturn(authentication);
         return token;
     }
 
@@ -499,7 +856,25 @@ class McpGatewayTest {
         return post(PATH).header("Authorization", "Bearer " + token).contentType(MediaType.APPLICATION_JSON).content(body);
     }
 
+    private static RequestPostProcessor coreReplies(int status, String reply) {
+        return request -> {
+            NEXT_REPLY.set(new CoreReply(status, reply));
+            return request;
+        };
+    }
+
+    private static class CoreReply {
+        private final int status;
+        private final String reply;
+
+        CoreReply(int status, String reply) {
+            this.status = status;
+            this.reply = reply;
+        }
+    }
+
     private static class CoreRequest {
+        private final String uri;
         private final byte[] body;
         private final String contentType;
         private final String accept;
@@ -510,6 +885,7 @@ class McpGatewayTest {
         private final List<String> gatewayTokens;
 
         CoreRequest(HttpExchange exchange) throws IOException {
+            uri = exchange.getRequestURI().toString();
             body = StreamUtils.copyToByteArray(exchange.getRequestBody());
             contentType = exchange.getRequestHeaders().getFirst("Content-Type");
             accept = exchange.getRequestHeaders().getFirst("Accept");
@@ -532,8 +908,8 @@ class McpGatewayTest {
             core.createContext("/", exchange -> {
                 try {
                     CORE_REQUESTS.add(new CoreRequest(exchange));
-                    String query = exchange.getRequestURI().getQuery();
-                    if (query == null) {
+                    CoreReply next = NEXT_REPLY.getAndSet(null);
+                    if (next == null) {
                         exchange.sendResponseHeaders(202, -1);
                     } else {
                         exchange.getResponseHeaders().set("Content-Type", JSON);
@@ -545,9 +921,8 @@ class McpGatewayTest {
                         exchange.getResponseHeaders().set("Connection", connection);
                         exchange.getResponseHeaders().set("X-Upstream-Hop", "private");
                         exchange.getResponseHeaders().set("Set-Cookie", "private=1");
-                        String[] params = query.split("&");
-                        byte[] reply = coreReply(params.length > 1 ? params[1].substring("reply=".length()) : "rpc-error");
-                        exchange.sendResponseHeaders(Integer.parseInt(params[0].substring("status=".length())), reply.length);
+                        byte[] reply = coreReply(next.reply);
+                        exchange.sendResponseHeaders(next.status, reply.length);
                         exchange.getResponseBody().write(reply);
                     }
                 } finally {
