@@ -13,6 +13,8 @@ import io.opentracing.Span;
 import io.opentracing.mock.MockSpan;
 import io.opentracing.mock.MockTracer;
 import io.opentracing.util.GlobalTracer;
+import org.apache.http.NoHttpResponseException;
+import org.apache.http.conn.ConnectTimeoutException;
 import org.apache.http.conn.ConnectionPoolTimeoutException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -682,16 +684,14 @@ class McpGatewayTest {
     @Test
     void warnsOnceWithTheCauseWhenTheCoreRefusesOrTimesOut() throws Exception {
         String coreUrl = properties.getApiProxyUrl();
-        ServerSocket silentCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
-        try {
+        // The listening socket accepts connections and never replies.
+        try (ServerSocket silentCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             properties.setApiProxyUrl("http://127.0.0.1:" + silentCore.getLocalPort());
-            assertThat(warningForFailedCall(504, "timeout"))
-                .contains("java.net.SocketTimeoutException: ").containsIgnoringCase("read timed out");
-            silentCore.close();
-            assertThat(warningForFailedCall(502, "upstream_error"))
-                .contains("java.net.ConnectException: ").containsIgnoringCase("connection refused");
+            assertThat(warningForFailedCall(504, "timeout")).contains(": read_timeout (", "java.net.SocketTimeoutException");
+            // Nothing listens on reserved port 1, and it is never handed out as a free port.
+            properties.setApiProxyUrl("http://127.0.0.1:1");
+            assertThat(warningForFailedCall(502, "upstream_error")).contains(": refused (", "java.net.ConnectException");
         } finally {
-            silentCore.close();
             properties.setApiProxyUrl(coreUrl);
         }
     }
@@ -717,20 +717,45 @@ class McpGatewayTest {
             reply.setDaemon(true);
             reply.start();
             properties.setApiProxyUrl("http://127.0.0.1:" + brokenCore.getLocalPort());
-            assertThat(warningForFailedCall(502, "upstream_error")).endsWith("org.apache.http.MalformedChunkCodingException");
+            assertThat(warningForFailedCall(502, "upstream_error"))
+                .contains(": other (").endsWith("org.apache.http.MalformedChunkCodingException)");
         } finally {
             properties.setApiProxyUrl(coreUrl);
         }
     }
 
     @Test
-    void describesOtherNetworkFailures() {
-        assertThat(describe(new UnknownHostException("core.example"))).endsWith("java.net.UnknownHostException: core.example");
-        assertThat(describe(new SocketException("Connection reset"))).endsWith("java.net.SocketException: Connection reset");
-        assertThat(describe(new ConnectionPoolTimeoutException("Timeout waiting for connection from pool")))
-            .endsWith("ConnectionPoolTimeoutException: Timeout waiting for connection from pool");
-        assertThat(describe(new SocketException(String.join("", Collections.nCopies(1000, "x")))).length()).isLessThan(400);
-        assertThat(describe(new IOException("private"))).endsWith("java.io.IOException");
+    void describesFailuresWithFixedLabels() {
+        assertThat(describe(new UnknownHostException("private"))).isEqualTo(described("dns", "java.net.UnknownHostException"));
+        assertThat(describe(new ConnectTimeoutException("private")))
+            .isEqualTo(described("connect_timeout", "org.apache.http.conn.ConnectTimeoutException"));
+        assertThat(describe(new ConnectionPoolTimeoutException("private")))
+            .isEqualTo(described("pool_timeout", "org.apache.http.conn.ConnectionPoolTimeoutException"));
+        assertThat(describe(new NoHttpResponseException("private")))
+            .isEqualTo(described("no_response", "org.apache.http.NoHttpResponseException"));
+        assertThat(describe(new IOException("private"))).isEqualTo(described("other", "java.io.IOException"));
+        assertThat(describe(new SocketException(null))).isEqualTo(described("other", "java.net.SocketException"));
+        String privateText = "\r\nevent=mcp_request token=private";
+        assertThat(describe(new SocketException(privateText))).isEqualTo(described("other", "java.net.SocketException"));
+        assertThat(describe(new SocketException("Connection reset" + privateText)))
+            .isEqualTo(described("reset", "java.net.SocketException"));
+    }
+
+    @Test
+    void describesAtMostSixCauses() {
+        IOException first = new IOException();
+        first.initCause(new IOException(first));
+        IOException deep = new IOException();
+        for (int i = 0; i < 100; i++) {
+            deep = new IOException(deep);
+        }
+        String expected = described("other", String.join(" > ", Collections.nCopies(5, "java.io.IOException")));
+        assertThat(describe(first)).isEqualTo(expected);
+        assertThat(describe(deep)).isEqualTo(expected);
+    }
+
+    private static String described(String label, String causes) {
+        return label + " (org.springframework.web.client.ResourceAccessException > " + causes + ")";
     }
 
     private static String describe(IOException cause) {

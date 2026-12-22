@@ -6,10 +6,9 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.http.NoHttpResponseException;
 import org.apache.http.conn.ConnectTimeoutException;
+import org.apache.http.conn.ConnectionPoolTimeoutException;
 import org.mskcc.cbio.oncokb.config.application.ApplicationProperties;
 import org.mskcc.cbio.oncokb.domain.Token;
 import org.mskcc.cbio.oncokb.domain.User;
@@ -40,6 +39,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.annotation.PostConstruct;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
@@ -60,7 +60,6 @@ public class ApiProxy {
     private static final String MCP_PATH = ApiProxyService.MCP_PATH;
     private static final JsonFactory MCP_JSON = new JsonFactory();
     private static final int MAX_LOGGED_CAUSES = 6;
-    private static final int MAX_LOGGED_MESSAGE_LENGTH = 200;
     private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null, null);
 
     private final Logger log = LoggerFactory.getLogger(ApiProxy.class);
@@ -169,19 +168,50 @@ public class ApiProxy {
     }
 
     /**
-     * Describes a failed core call without private data. The exception itself must not be logged: the HTTP client quotes
-     * malformed core replies in some messages, and a reply can repeat the caller's arguments. Only messages of network
-     * exceptions, which hold at most the core's address, are included.
+     * Describes a failed core call with a fixed label and exception class names. Exception messages are never logged,
+     * because they can quote the core's reply, which can repeat the caller's arguments.
      */
     static String describeMcpFailure(RestClientException e) {
-        List<Throwable> chain = ExceptionUtils.getThrowableList(e);
-        String classes = chain.stream().limit(MAX_LOGGED_CAUSES).map(cause -> cause.getClass().getName())
-            .collect(Collectors.joining(" > "));
-        Throwable root = chain.get(chain.size() - 1);
-        boolean safeMessage = root instanceof SocketException || root instanceof SocketTimeoutException
-            || root instanceof UnknownHostException || root instanceof ConnectTimeoutException
-            || root instanceof NoHttpResponseException;
-        return safeMessage ? classes + ": " + StringUtils.abbreviate(root.getMessage(), MAX_LOGGED_MESSAGE_LENGTH) : classes;
+        String label = "other";
+        StringBuilder classes = new StringBuilder();
+        Throwable cause = e;
+        for (int i = 0; i < MAX_LOGGED_CAUSES && cause != null; i++) {
+            classes.append(i == 0 ? "" : " > ").append(cause.getClass().getName());
+            if ("other".equals(label)) {
+                label = mcpFailureLabel(cause);
+            }
+            cause = cause.getCause();
+        }
+        return label + " (" + classes + ")";
+    }
+
+    private static String mcpFailureLabel(Throwable cause) {
+        if (cause instanceof ConnectionPoolTimeoutException) {
+            return "pool_timeout";
+        }
+        if (cause instanceof ConnectTimeoutException) {
+            return "connect_timeout";
+        }
+        if (cause instanceof SocketTimeoutException) {
+            return "read_timeout";
+        }
+        if (cause instanceof UnknownHostException) {
+            return "dns";
+        }
+        if (cause instanceof NoHttpResponseException) {
+            return "no_response";
+        }
+        // The JDK uses these two classes for several failures, which only the message tells apart.
+        if (cause.getClass() == ConnectException.class || cause.getClass() == SocketException.class) {
+            String message = String.valueOf(cause.getMessage());
+            if (message.startsWith("Connection refused")) {
+                return "refused";
+            }
+            if (message.startsWith("Connection reset")) {
+                return "reset";
+            }
+        }
+        return "other";
     }
 
     private Outcome mcpOutcome(ResponseEntity<byte[]> response, boolean toolCall) {
