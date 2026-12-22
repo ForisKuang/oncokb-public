@@ -22,12 +22,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Core under test: oncokb/oncokb#4288 head (gateway shared secret).
-      # TODO: Switch to oncokb/oncokb once oncokb/oncokb#4283 and its stack merge.
+      # Core under test: the code of oncokb/oncokb#4299 (MCP server), on branch polly/mcp-germline-hgvsc.
+      # TODO: Repin to a commit on oncokb/oncokb master once oncokb/oncokb#4299 merges.
       - uses: actions/checkout@v4
         with:
-          repository: ForisKuang/oncokb
-          ref: 0769c55d820214c0149c34b11c0faa38f01e416b
+          repository: oncokb/oncokb
+          ref: b7fb8a5be865e5ba0606690f1c36a73878925440
           path: core-source
           persist-credentials: false
       - uses: actions/setup-java@v4

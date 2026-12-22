@@ -3,8 +3,8 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../.."
-# Core under test: oncokb/oncokb#4288 (gateway shared secret). CI pins the same commit.
-CORE_REF=${CORE_REF:-0769c55d820214c0149c34b11c0faa38f01e416b}
+# Core under test: oncokb/oncokb#4299 (MCP server). CI pins the same commit.
+CORE_REF=${CORE_REF:-b7fb8a5be865e5ba0606690f1c36a73878925440}
 export CORE_DB_PORT=${CORE_DB_PORT:-43306} GATEWAY_DB_PORT=${GATEWAY_DB_PORT:-43307}
 export CORE_PORT=${CORE_PORT:-48080} UPSTREAM_PORT=${UPSTREAM_PORT:-48081}
 export GATEWAY_PORT=${GATEWAY_PORT:-49095}
@@ -85,9 +85,9 @@ fi
 # Cheap prerequisite checks, before anything is built or started.
 if [[ -z ${CORE_SOURCE:-} ]]; then
     fail "CORE_SOURCE is not set." \
-        "Point it at a git checkout of OncoKB core (oncokb/oncokb) at the head of oncokb/oncokb#4288," \
+        "Point it at a git checkout of OncoKB core (oncokb/oncokb) with the code of oncokb/oncokb#4299," \
         "commit $CORE_REF. For example:" \
-        "  git clone https://github.com/ForisKuang/oncokb.git ~/oncokb && git -C ~/oncokb checkout $CORE_REF" \
+        "  git clone https://github.com/oncokb/oncokb.git ~/oncokb && git -C ~/oncokb checkout $CORE_REF" \
         "  CORE_SOURCE=~/oncokb scripts/mcp-gateway-e2e/run.sh" \
         "See scripts/mcp-gateway-e2e/README.md."
 fi
@@ -362,7 +362,7 @@ if (( attempt == 120 )); then
 fi
 "${compose[@]}" exec -T gateway-db mysql -uroot -proot oncokb_public <"$here/seed.sql"
 if [[ -z "$skip_tests" ]]; then
-    PYTHONDONTWRITEBYTECODE=1 uv run --isolated --python 3.12 --with-requirements "$here/requirements.lock" \
+    MCP_E2E_GATEWAY_LOG="$report/gateway.log" PYTHONDONTWRITEBYTECODE=1 uv run --isolated --python 3.12 --with-requirements "$here/requirements.lock" \
         pytest -p no:cacheprovider -q -rx --tb=short --durations=0 --junitxml="$report/junit.xml" "$here/test_gateway.py" \
         2>&1 | tee "$report/pytest.log"
 fi

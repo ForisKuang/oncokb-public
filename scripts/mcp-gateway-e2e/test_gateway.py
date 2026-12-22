@@ -1,10 +1,11 @@
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from pathlib import Path
 
 import httpx
 import pymysql
@@ -30,8 +31,15 @@ HEADERS = {
 }
 GATEWAY = f"http://127.0.0.1:{os.getenv('GATEWAY_PORT', '49095')}{PATH}"
 CORE = f"http://127.0.0.1:{os.getenv('CORE_PORT', '48080')}"
+# Reserved Mcp-Session-Id values that select a relay probe. The gateway forwards this
+# header to core but drops the query string. Any other value is relayed to core.
+SESSION_ID = "Mcp-Session-Id"
+RELAY_HEADERS = "e2e-relay-headers"
+RELAY_DISCONNECT = "e2e-relay-disconnect"
+RELAY_SLOW = "e2e-relay-slow"
 REQUEST_LIMIT = 1048576
 REQUEST_ID = "gateway-e2e"
+API_USER = 9101
 BARRIER_USER = 9103
 # Matches the positive-write window. A missing barrier write fails after it.
 USAGE_TIMEOUT = 10
@@ -41,6 +49,16 @@ SECRET = os.environ["MCP_GATEWAY_SECRET"]
 FORGED = "forged-" + "0" * 40
 # The gateway's MCP read timeout; run.sh passes the same value to the gateway.
 READ_TIMEOUT = int(os.getenv("MCP_E2E_MCP_READ_TIMEOUT_MS", "5000")) / 1000
+# The gateway's stdout; run.sh passes the path.
+GATEWAY_LOG = Path(os.environ["MCP_E2E_GATEWAY_LOG"])
+LOG_TIMEOUT = 10
+# The message format documented in the README section "MCP observability in Datadog".
+TELEMETRY = re.compile(
+    r"event=mcp_request(?: method=(?P<method>\S+))?(?: tool=(?P<tool>\S+))?"
+    r"(?: user_id=(?P<user_id>[0-9]+))? outcome=(?P<outcome>\w+)"
+    r" http_status=(?P<http_status>[0-9]+) duration_ms=[0-9]+$"
+)
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.\w+")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -51,15 +69,15 @@ def upstream():
         def do_POST(self):
             requests.append(self.path)
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            mode = urlsplit(self.path).query
-            if mode == "fault=disconnect":
+            mode = self.headers.get(SESSION_ID)
+            if mode == RELAY_DISCONNECT:
                 self.close_connection = True
                 return
-            if mode == "fault=slow":
+            if mode == RELAY_SLOW:
                 # Twice the configured gateway read timeout.
                 time.sleep(2 * READ_TIMEOUT)
                 return
-            if mode == "probe=headers":
+            if mode == RELAY_HEADERS:
                 echoed = {
                     key: self.headers.get(key)
                     for key in (
@@ -304,9 +322,7 @@ def test_notifications_are_free(method, params):
 
 def test_headers_cross_gateway():
     before = usage()
-    response = rpc(
-        "tools/call", CALL, query="?probe=headers", headers={"Mcp-Session-Id": "probe"}
-    )
+    response = rpc("tools/call", CALL, headers={SESSION_ID: RELAY_HEADERS})
     assert response.status_code == 202
     assert response.headers["Mcp-Session-Id"] == "fake-session"
     assert response.headers["MCP-Protocol-Version"] == VERSION
@@ -314,7 +330,7 @@ def test_headers_cross_gateway():
     assert response.json() == {
         **HEADERS,
         "Content-Type": "application/json",
-        "Mcp-Session-Id": "probe",
+        SESSION_ID: RELAY_HEADERS,
         "Authorization": None,
         GATEWAY_TOKEN: [SECRET],
     }
@@ -324,7 +340,9 @@ def test_headers_cross_gateway():
 def test_client_gateway_token_is_replaced():
     before = usage()
     response = rpc(
-        "tools/call", CALL, query="?probe=headers", headers={GATEWAY_TOKEN: FORGED}
+        "tools/call",
+        CALL,
+        headers={SESSION_ID: RELAY_HEADERS, GATEWAY_TOKEN: FORGED},
     )
     assert response.status_code == 202
     assert response.json()[GATEWAY_TOKEN] == [SECRET]
@@ -392,16 +410,106 @@ def test_oversized_request_is_free():
 @pytest.mark.parametrize(
     ("fault", "status", "code"),
     [
-        ("disconnect", 502, -32000),
-        ("slow", 504, -32001),
+        (RELAY_DISCONNECT, 502, -32000),
+        (RELAY_SLOW, 504, -32001),
     ],
+    ids=["disconnect", "slow"],
 )
 def test_upstream_fault_is_free(fault, status, code):
     before = usage()
     assert (
-        rpc_body(rpc("tools/call", CALL, query=f"?fault={fault}"), status)["error"][
+        rpc_body(rpc("tools/call", CALL, headers={SESSION_ID: fault}), status)["error"][
             "code"
         ]
         == code
     )
     assert_no_usage(before)
+
+
+def test_client_query_string_is_dropped(upstream):
+    before = usage()
+    forwarded = len(upstream)
+    body = rpc_body(rpc("tools/call", CALL, query="?probe=query&alteration=V600W"))
+    assert upstream[forwarded:] == [PATH]
+    assert body["result"]["isError"] is False
+    assert body["result"]["structuredContent"]["query"]["alteration"] == "V600E"
+    assert_one_use(before, API_USER)
+
+
+def assert_telemetry(offset, tool, outcome, http_status):
+    """Assert the case that started at log `offset` wrote exactly one telemetry line.
+
+    The gateway writes the line on the request thread before it responds, so every
+    line the case caused comes before the line of a barrier call made after it.
+    """
+    rpc_body(rpc("tools/call", CALL, token=BARRIER))
+    deadline = time.monotonic() + LOG_TIMEOUT
+    while True:
+        with GATEWAY_LOG.open("rb") as log:
+            log.seek(offset)
+            written = log.read()
+        # Leave out a last line that is still being written.
+        complete = written[: written.rfind(b"\n") + 1].decode(errors="replace")
+        lines = complete.splitlines()
+        events = [line for line in lines if "event=mcp_request" in line]
+        if any(f" user_id={BARRIER_USER} " in line for line in events):
+            break
+        assert time.monotonic() < deadline, "No telemetry line for the barrier call"
+        time.sleep(0.1)
+
+    # Report only which kind of value leaked, never the line, which may hold the secret.
+    sensitive = {
+        "API token": API,
+        "barrier token": BARRIER,
+        "gateway secret": SECRET,
+        "variant": ARGS["alteration"],
+    }
+    leaked = [name for name, value in sensitive.items() if value in complete]
+    if EMAIL.search(complete):
+        leaked.append("email")
+    assert leaked == []
+
+    parsed = [TELEMETRY.search(line) for line in events]
+    assert all(parsed), "A telemetry line does not match the documented format"
+    common = {"method": "tools/call"}
+    assert [match.groupdict() for match in parsed] == [
+        {
+            **common,
+            "tool": tool,
+            "user_id": str(API_USER),
+            "outcome": outcome,
+            "http_status": str(http_status),
+        },
+        {
+            **common,
+            "tool": TOOL,
+            "user_id": str(BARRIER_USER),
+            "outcome": "success",
+            "http_status": "200",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [CALL, {"name": "get_guide", "arguments": {"name": "overview"}}],
+    ids=[TOOL, "get_guide"],
+)
+def test_successful_tool_call_is_logged_once(call):
+    offset = GATEWAY_LOG.stat().st_size
+    assert rpc_body(rpc("tools/call", call))["result"]["isError"] is False
+    assert_telemetry(offset, call["name"], "success", 200)
+
+
+@pytest.mark.parametrize(
+    ("fault", "status", "outcome"),
+    [
+        (RELAY_DISCONNECT, 502, "upstream_error"),
+        (RELAY_SLOW, 504, "timeout"),
+    ],
+    ids=["disconnect", "slow"],
+)
+def test_upstream_fault_is_logged_once(fault, status, outcome):
+    offset = GATEWAY_LOG.stat().st_size
+    rpc_body(rpc("tools/call", CALL, headers={SESSION_ID: fault}), status)
+    assert_telemetry(offset, TOOL, outcome, status)

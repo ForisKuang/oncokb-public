@@ -8,11 +8,11 @@ The suite runs the Java 8 gateway with the dev profile and OncoKB core with MCP 
 
 The launcher checks these before it builds anything and exits with a message naming what is missing.
 
-- `CORE_SOURCE`: a git checkout of OncoKB core. The suite targets `0769c55d820214c0149c34b11c0faa38f01e416b`, the head of oncokb/oncokb#4288 (MCP safety, stacked on #4283). The launcher builds core from it and mounts its `api_test/mysql_dumps/oncokb_v7_1_demo.sql.gz` demo dump. It warns when the checkout's HEAD differs; set `CORE_REF` to silence that for another commit. Until the stack merges, the commit lives on the fork:
+- `CORE_SOURCE`: a git checkout of OncoKB core. The suite targets `b7fb8a5be865e5ba0606690f1c36a73878925440`, the code of oncokb/oncokb#4299 (MCP server). The launcher builds core from it and mounts its `api_test/mysql_dumps/oncokb_v7_1_demo.sql.gz` demo dump. It warns when the checkout's HEAD differs; set `CORE_REF` to silence that for another commit. Until that PR merges, the commit is on the oncokb/oncokb branch `polly/mcp-germline-hgvsc`:
 
   ```sh
-  git clone https://github.com/ForisKuang/oncokb.git ~/oncokb
-  git -C ~/oncokb checkout 0769c55d820214c0149c34b11c0faa38f01e416b
+  git clone https://github.com/oncokb/oncokb.git ~/oncokb
+  git -C ~/oncokb checkout b7fb8a5be865e5ba0606690f1c36a73878925440
   ```
 
 - A Java 8 JDK: `java -version` must report `1.8` and `javac` must be on `PATH`. On macOS, `export JAVA_HOME=$(/usr/libexec/java_home -v 1.8)` works only when a Java 8 JDK is installed. If it reports none, install a Zulu or Temurin 8 JDK (the arm64 build on Apple Silicon), for example `brew install --cask zulu@8` or the `.tar.gz` from azul.com or adoptium.net, then point `JAVA_HOME` at its `Contents/Home` and put `$JAVA_HOME/bin` first on `PATH`.
@@ -72,10 +72,12 @@ It stops only the core and gateway JVMs this launcher started, using the process
 
 ## Coverage
 
-The official MCP SDK initializes, discovers tools, and annotates BRAF V600E through the gateway using an API-user token. Service-account tokens receive HTTP 403 without reaching core or recording usage. Each MCP user must use their own OncoKB account and API token. Raw requests exercise denied credentials, notifications, validation errors, and the request limit. A local upstream relay forwards ordinary traffic to core, keeping repeated headers, and provides deterministic header, disconnect, and timeout probes.
+The official MCP SDK initializes, discovers tools, and annotates BRAF V600E through the gateway using an API-user token. Service-account tokens receive HTTP 403 without reaching core or recording usage. Each MCP user must use their own OncoKB account and API token. Raw requests exercise denied credentials, notifications, validation errors, and the request limit. A local upstream relay forwards ordinary traffic to core, keeping repeated headers, and provides deterministic header, disconnect, and timeout probes. A test selects a probe with a reserved `Mcp-Session-Id` value (`e2e-relay-headers`, `e2e-relay-disconnect`, or `e2e-relay-slow`), because the gateway forwards that header but not the query string. A separate case sends a query string and checks that core gets the bare path while the call still succeeds and is counted once.
 
 The gateway authenticates itself to core with `X-OncoKB-Gateway-Token`. The header probe shows the gateway sends exactly one copy carrying the configured secret, and a client-supplied token is replaced rather than forwarded. A tool call that sends a forged token through the gateway still succeeds and is counted once. Direct calls to core's `/api/v1/mcp` get HTTP 403 when the token is missing, wrong, empty, repeated, comma-joined, or a prefix of the secret. The same direct call with the secret succeeds and records no usage. The gateway's HTTP 503 response when it has no secret needs a second gateway and is covered by `McpGatewayTest` instead.
 
+The telemetry cases read the gateway's own log (`gateway.log` in the report directory, passed to pytest as `MCP_E2E_GATEWAY_LOG`). They follow each request with a barrier call from the dedicated fixture user and wait up to 10 seconds for its `event=mcp_request` line. The request must have written exactly one line before it, with the documented format and the expected tool, numeric user ID, outcome, and HTTP status. Nothing the gateway logged in between may contain a token, the gateway secret, the variant, or an email address.
+
 The runner polls asynchronous `token_stats` writes and compares the totals by fixture user and resource for each case, including a protocol-successful uncurated annotation. MCP is not on the usage list, so the counts also prove MCP metering does not depend on it. The suite requires exactly one persisted unit under `POST /api/v1/mcp#<tool>` for each successful call and zero for the negative cases. The key follows the existing method-and-path format. Each case ends with a successful barrier call from a dedicated fixture user and waits up to 10 seconds for that user's write. The launcher runs the gateway's usage writer with one thread, so writes commit in request order and the barrier write lands after any write the case queued. The case passes only when the delta equals its expected writes plus the barrier.
 
-The suite collects 26 cases from 15 test functions: 17 gateway cases from before the shared secret, plus 2 gateway token-replacement cases, 6 direct-core 403 cases, and 1 direct-core control.
+The suite collects 31 cases from 18 test functions: the 26 cases that predate the telemetry work, plus 1 query-string case and 4 telemetry cases (2 successful tools and 2 upstream faults).
