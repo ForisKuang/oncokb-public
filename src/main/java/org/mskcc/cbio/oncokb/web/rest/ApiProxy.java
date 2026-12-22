@@ -6,6 +6,9 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.http.NoHttpResponseException;
 import org.apache.http.conn.ConnectTimeoutException;
 import org.mskcc.cbio.oncokb.config.application.ApplicationProperties;
 import org.mskcc.cbio.oncokb.domain.Token;
@@ -37,9 +40,11 @@ import javax.servlet.http.HttpServletRequest;
 import javax.annotation.PostConstruct;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
@@ -54,6 +59,8 @@ import java.util.stream.Collectors;
 public class ApiProxy {
     private static final String MCP_PATH = ApiProxyService.MCP_PATH;
     private static final JsonFactory MCP_JSON = new JsonFactory();
+    private static final int MAX_LOGGED_CAUSES = 6;
+    private static final int MAX_LOGGED_MESSAGE_LENGTH = 200;
     private static final McpMessage EMPTY_MCP_MESSAGE = new McpMessage("null", null, null);
 
     private final Logger log = LoggerFactory.getLogger(ApiProxy.class);
@@ -140,6 +147,7 @@ public class ApiProxy {
             telemetry.outcome(Outcome.NOT_CONFIGURED);
             return mcpError(HttpStatus.SERVICE_UNAVAILABLE, message.id, -32004, "MCP gateway is unavailable");
         } catch (RestClientException e) {
+            log.warn("MCP request to OncoKB core failed: {}", describeMcpFailure(e));
             if (e.contains(SocketTimeoutException.class) && !e.contains(ConnectTimeoutException.class)) {
                 telemetry.outcome(Outcome.TIMEOUT);
                 return mcpError(HttpStatus.GATEWAY_TIMEOUT, message.id, -32001, "OncoKB core response timed out");
@@ -158,6 +166,22 @@ public class ApiProxy {
             }
         }
         return response;
+    }
+
+    /**
+     * Describes a failed core call without private data. The exception itself must not be logged: the HTTP client quotes
+     * malformed core replies in some messages, and a reply can repeat the caller's arguments. Only messages of network
+     * exceptions, which hold at most the core's address, are included.
+     */
+    static String describeMcpFailure(RestClientException e) {
+        List<Throwable> chain = ExceptionUtils.getThrowableList(e);
+        String classes = chain.stream().limit(MAX_LOGGED_CAUSES).map(cause -> cause.getClass().getName())
+            .collect(Collectors.joining(" > "));
+        Throwable root = chain.get(chain.size() - 1);
+        boolean safeMessage = root instanceof SocketException || root instanceof SocketTimeoutException
+            || root instanceof UnknownHostException || root instanceof ConnectTimeoutException
+            || root instanceof NoHttpResponseException;
+        return safeMessage ? classes + ": " + StringUtils.abbreviate(root.getMessage(), MAX_LOGGED_MESSAGE_LENGTH) : classes;
     }
 
     private Outcome mcpOutcome(ResponseEntity<byte[]> response, boolean toolCall) {

@@ -13,6 +13,7 @@ import io.opentracing.Span;
 import io.opentracing.mock.MockSpan;
 import io.opentracing.mock.MockTracer;
 import io.opentracing.util.GlobalTracer;
+import org.apache.http.conn.ConnectionPoolTimeoutException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,6 +52,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.util.StreamUtils;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.CorsFilter;
@@ -63,6 +65,9 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
@@ -117,6 +122,7 @@ class McpGatewayTest {
     private static final MockTracer MOCK_TRACER = new MockTracer();
     private static final long USER_ID = 4217L;
     private static final Logger TELEMETRY_LOG = (Logger) LoggerFactory.getLogger(McpRequestTelemetry.LOGGER_NAME);
+    private static final Logger PROXY_LOG = (Logger) LoggerFactory.getLogger(ApiProxy.class);
     private static HttpServer core;
     /** The test core's next reply. It is used once; without one the core sends an empty 202. */
     private static final AtomicReference<CoreReply> NEXT_REPLY = new AtomicReference<>();
@@ -671,6 +677,94 @@ class McpGatewayTest {
             silentCore.close();
             properties.setApiProxyUrl(coreUrl);
         }
+    }
+
+    @Test
+    void warnsOnceWithTheCauseWhenTheCoreRefusesOrTimesOut() throws Exception {
+        String coreUrl = properties.getApiProxyUrl();
+        ServerSocket silentCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        try {
+            properties.setApiProxyUrl("http://127.0.0.1:" + silentCore.getLocalPort());
+            assertThat(warningForFailedCall(504, "timeout"))
+                .contains("java.net.SocketTimeoutException: ").containsIgnoringCase("read timed out");
+            silentCore.close();
+            assertThat(warningForFailedCall(502, "upstream_error"))
+                .contains("java.net.ConnectException: ").containsIgnoringCase("connection refused");
+        } finally {
+            silentCore.close();
+            properties.setApiProxyUrl(coreUrl);
+        }
+    }
+
+    @Test
+    void warnsWithoutQuotingAMalformedCoreReply() throws Exception {
+        String coreUrl = properties.getApiProxyUrl();
+        try (ServerSocket brokenCore = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            // The HTTP client's exception message quotes the invalid chunk size.
+            Thread reply = new Thread(() -> {
+                try (Socket socket = brokenCore.accept()) {
+                    socket.getInputStream().read(new byte[8192]);
+                    socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + "Transfer-Encoding: chunked\r\n\r\nPRIVATE_GENE\r\n").getBytes(StandardCharsets.US_ASCII));
+                    socket.shutdownOutput();
+                    while (socket.getInputStream().read() != -1) {
+                        // Wait for the gateway to close, so that the reply is not lost to a connection reset.
+                    }
+                } catch (IOException e) {
+                    // The assertions below fail if the reply was not sent.
+                }
+            });
+            reply.setDaemon(true);
+            reply.start();
+            properties.setApiProxyUrl("http://127.0.0.1:" + brokenCore.getLocalPort());
+            assertThat(warningForFailedCall(502, "upstream_error")).endsWith("org.apache.http.MalformedChunkCodingException");
+        } finally {
+            properties.setApiProxyUrl(coreUrl);
+        }
+    }
+
+    @Test
+    void describesOtherNetworkFailures() {
+        assertThat(describe(new UnknownHostException("core.example"))).endsWith("java.net.UnknownHostException: core.example");
+        assertThat(describe(new SocketException("Connection reset"))).endsWith("java.net.SocketException: Connection reset");
+        assertThat(describe(new ConnectionPoolTimeoutException("Timeout waiting for connection from pool")))
+            .endsWith("ConnectionPoolTimeoutException: Timeout waiting for connection from pool");
+        assertThat(describe(new SocketException(String.join("", Collections.nCopies(1000, "x")))).length()).isLessThan(400);
+        assertThat(describe(new IOException("private"))).endsWith("java.io.IOException");
+    }
+
+    private static String describe(IOException cause) {
+        return ApiProxy.describeMcpFailure(new ResourceAccessException("private", cause));
+    }
+
+    /** Sends private data to a failing core. Checks the telemetry line and the single warning, and returns the warning. */
+    private String warningForFailedCall(int expectedStatus, String outcome) throws Exception {
+        UUID token = UUID.randomUUID();
+        UsernamePasswordAuthenticationToken authentication = new UsernamePasswordAuthenticationToken(
+            "private." + token + "@example.org", token, Collections.singletonList(new SimpleGrantedAuthority(AuthoritiesConstants.API)));
+        authentication.setDetails(USER_ID);
+        when(tokenProvider.validateToken(token)).thenReturn(true);
+        when(tokenProvider.getAuthentication(token)).thenReturn(authentication);
+        String body = "{\"jsonrpc\":\"2.0\",\"id\":\"private-rpc-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"info\","
+            + "\"arguments\":{\"hugoSymbol\":\"PRIVATE_GENE\"}}}";
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        PROXY_LOG.addAppender(appender);
+        try {
+            report(request(token, body).queryParam("q", "private-query"), expectedStatus)
+                .assertFields("tools/call", "info", USER_ID, outcome, expectedStatus);
+        } finally {
+            PROXY_LOG.detachAppender(appender);
+        }
+        verifyNoInteractions(tokenStats);
+        assertThat(appender.list).hasSize(1);
+        ILoggingEvent warning = appender.list.get(0);
+        assertThat(warning.getLevel()).isEqualTo(Level.WARN);
+        assertThat(warning.getThrowableProxy()).isNull();
+        assertThat(warning.getFormattedMessage()).startsWith("MCP request to OncoKB core failed: ")
+            .doesNotContain("event=mcp_request", TEST_GATEWAY_SECRET, token.toString(), "private", "PRIVATE", "example.org",
+                "hugoSymbol", "\n");
+        return warning.getFormattedMessage();
     }
 
     @Test
